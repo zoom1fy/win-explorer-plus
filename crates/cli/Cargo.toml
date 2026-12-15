@@ -1,0 +1,29 @@
+[package]
+name = "wxp-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "wxp"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+wxp-core.workspace = true
+wxp-explorer.workspace = true
+wxp-store.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+winreg.workspace = true
+windows = { workspace = true, features = ["Win32_System_Console"] }
