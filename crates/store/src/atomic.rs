@@ -107,6 +107,18 @@ fn sibling(path: &Path, extension: &str) -> PathBuf {
     path.with_file_name(format!("{name}.{extension}"))
 }
 
+/// Removes `path` and its `.bak` sibling, ignoring files that do not exist.
+pub(crate) fn remove_file_and_backup(path: &Path, op: &'static str) -> Result<(), StoreError> {
+    for candidate in [path.to_path_buf(), sibling(path, BACKUP_EXTENSION)] {
+        match fs::remove_file(&candidate) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StoreError::io(op, &error)),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

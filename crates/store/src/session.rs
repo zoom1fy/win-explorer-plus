@@ -1,11 +1,31 @@
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use wxp_core::{DomainError, SessionSnapshot, SessionStore, StoreError};
+use serde::Serialize;
+use wxp_core::{DomainError, SessionSnapshot, SessionStore, StoreError, UnixSeconds};
 
 use crate::Paths;
+use crate::atomic::{read_optional, remove_file_and_backup};
 use crate::json::{read_json, write_json};
 
-/// File-backed session store: `<data dir>/session.json`.
+/// Number of recent snapshots kept in `<data dir>/sessions`.
+pub const SESSION_HISTORY_LIMIT: usize = 5;
+
+static HISTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// One entry of the session history ring.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SessionHistoryEntry {
+    pub file: PathBuf,
+    pub captured_at: UnixSeconds,
+    pub windows: usize,
+    pub tabs: usize,
+}
+
+/// File-backed session store: `<data dir>/session.json` plus a ring of the
+/// last [`SESSION_HISTORY_LIMIT`] snapshots under `<data dir>/sessions/`.
 #[derive(Clone, Debug)]
 pub struct FileSessionStore {
     paths: Paths,
@@ -14,6 +34,58 @@ pub struct FileSessionStore {
 impl FileSessionStore {
     pub fn new(paths: Paths) -> Self {
         Self { paths }
+    }
+
+    /// Snapshots recorded in `<data dir>/sessions`, newest first.
+    pub fn history(&self) -> Result<Vec<SessionHistoryEntry>, StoreError> {
+        let mut files = history_files(&self.paths.sessions_dir())?;
+        files.reverse();
+
+        let mut entries = Vec::with_capacity(files.len());
+        for file in files {
+            let Some(bytes) = read_optional(&file)? else {
+                continue;
+            };
+            let snapshot: SessionSnapshot = match serde_json::from_slice(&bytes) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %file.display(),
+                        %error,
+                        "skipping an unreadable session history entry"
+                    );
+                    continue;
+                }
+            };
+            if snapshot.validate().is_err() {
+                tracing::warn!(path = %file.display(), "skipping an invalid session history entry");
+                continue;
+            }
+            entries.push(SessionHistoryEntry {
+                file,
+                captured_at: snapshot.captured_at,
+                windows: snapshot.windows.len(),
+                tabs: snapshot.tab_count(),
+            });
+        }
+        Ok(entries)
+    }
+
+    fn record_history(&self, session: &SessionSnapshot) -> Result<(), StoreError> {
+        let directory = self.paths.sessions_dir();
+        let sequence = HISTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let file = directory.join(format!("{:013}-{:06}.json", now_millis(), sequence));
+        write_json(&file, session)?;
+        self.prune_history(&directory)
+    }
+
+    fn prune_history(&self, directory: &Path) -> Result<(), StoreError> {
+        let mut files = history_files(directory)?;
+        let excess = files.len().saturating_sub(SESSION_HISTORY_LIMIT);
+        for path in files.drain(..excess) {
+            remove_file_and_backup(&path, "prune session history")?;
+        }
+        Ok(())
     }
 }
 
@@ -41,17 +113,40 @@ impl SessionStore for FileSessionStore {
             path: path.display().to_string(),
             message: error.to_string(),
         })?;
-        write_json(&path, session)
+        write_json(&path, session)?;
+        self.record_history(session)
     }
 
     fn clear(&self) -> Result<(), StoreError> {
-        let path = self.paths.session_file();
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(StoreError::io("remove session", &error)),
+        remove_file_and_backup(&self.paths.session_file(), "remove session")
+    }
+}
+
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
+/// History files sorted oldest first (file names start with a millisecond stamp).
+fn history_files(directory: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let reader = match fs::read_dir(directory) {
+        Ok(reader) => reader,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(StoreError::io("read session history", &error)),
+    };
+
+    let mut files = Vec::new();
+    for entry in reader {
+        let entry = entry.map_err(|error| StoreError::io("read session history", &error))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            files.push(path);
         }
     }
+    files.sort();
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -59,10 +154,16 @@ mod tests {
     use super::*;
     use wxp_core::{Location, SessionSource, TabSnapshot, WindowSnapshot};
 
+    fn snapshot_with(captured_at: UnixSeconds, tabs: usize) -> SessionSnapshot {
+        let tabs = (0..tabs)
+            .map(|_| TabSnapshot::new(Location::parse(r"C:\Windows").expect("location"), "Windows"))
+            .collect();
+        let window = WindowSnapshot::new(tabs, 0).expect("window");
+        SessionSnapshot::new(SessionSource::Manual, vec![window], captured_at).expect("snapshot")
+    }
+
     fn snapshot() -> SessionSnapshot {
-        let tab = TabSnapshot::new(Location::parse(r"C:\Windows").expect("location"), "Windows");
-        let window = WindowSnapshot::new(vec![tab], 0).expect("window");
-        SessionSnapshot::new(SessionSource::Manual, vec![window], 42).expect("snapshot")
+        snapshot_with(42, 1)
     }
 
     fn store() -> (tempfile::TempDir, FileSessionStore) {
@@ -88,9 +189,11 @@ mod tests {
     }
 
     #[test]
-    fn clear_removes_the_file() {
+    fn clear_removes_the_file_and_backup() {
         let (_dir, store) = store();
-        store.save(&snapshot()).expect("save");
+        let snapshot = snapshot();
+        store.save(&snapshot).expect("first save");
+        store.save(&snapshot).expect("second save creates .bak");
         store.clear().expect("clear");
         assert!(store.load().expect("load").is_none());
         store.clear().expect("clear is idempotent");
@@ -125,5 +228,45 @@ mod tests {
 
         let error = store.load().expect_err("must fail");
         assert!(matches!(error, StoreError::SchemaTooNew { found: 99, .. }));
+    }
+
+    #[test]
+    fn records_history_and_keeps_the_last_five() {
+        let (_dir, store) = store();
+        for captured_at in 1..=7 {
+            store
+                .save(&snapshot_with(captured_at, captured_at as usize))
+                .expect("save");
+        }
+
+        let history = store.history().expect("history");
+        let stamps: Vec<i64> = history.iter().map(|entry| entry.captured_at).collect();
+        assert_eq!(stamps, vec![7, 6, 5, 4, 3]);
+        assert_eq!(history[0].tabs, 7);
+        assert_eq!(history[0].windows, 1);
+        assert!(history.iter().all(|entry| entry.file.exists()));
+    }
+
+    #[test]
+    fn history_is_empty_without_saves() {
+        let (_dir, store) = store();
+        assert!(store.history().expect("history").is_empty());
+    }
+
+    #[test]
+    fn history_skips_unreadable_entries() {
+        let (dir, store) = store();
+        store.save(&snapshot()).expect("save");
+        fs::write(
+            dir.path()
+                .join("sessions")
+                .join("0000000000001-000000.json"),
+            b"broken",
+        )
+        .expect("write broken");
+
+        let history = store.history().expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].captured_at, 42);
     }
 }
