@@ -46,6 +46,10 @@ impl Paths {
         self.root.join("session.json")
     }
 
+    pub fn aliases_file(&self) -> PathBuf {
+        self.root.join("aliases.json")
+    }
+
     pub fn presets_dir(&self) -> PathBuf {
         self.root.join("presets")
     }
@@ -101,6 +105,7 @@ mod tests {
     fn builds_paths_from_root() {
         let paths = Paths::at(r"C:\data");
         assert_eq!(paths.session_file(), PathBuf::from(r"C:\data\session.json"));
+        assert_eq!(paths.aliases_file(), PathBuf::from(r"C:\data\aliases.json"));
         assert_eq!(paths.presets_dir(), PathBuf::from(r"C:\data\presets"));
         assert_eq!(paths.corrupt_dir(), PathBuf::from(r"C:\data\corrupt"));
     }

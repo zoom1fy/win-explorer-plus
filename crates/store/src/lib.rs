@@ -6,6 +6,7 @@
 //! ```text
 //! settings.json
 //! session.json
+//! aliases.json  aliases of live tabs (reconciled by window and location)
 //! sessions/     history of auto snapshots
 //! presets/      one <uuid>.json per preset
 //! logs/         wxp.log.YYYY-MM-DD
@@ -15,6 +16,7 @@
 //! Every write goes through [`atomic::write_atomic`]: a temporary file, an
 //! `fsync`, then an atomic replace. The previous version is kept as `.bak`.
 
+pub mod aliases;
 pub mod atomic;
 pub mod json;
 pub mod paths;
@@ -22,6 +24,7 @@ pub mod presets;
 pub mod session;
 pub mod settings;
 
+pub use aliases::FileAliasStore;
 pub use atomic::{quarantine, read_optional, read_with_backup, write_atomic};
 pub use json::{read_json, write_json};
 pub use paths::Paths;
