@@ -2,9 +2,11 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/logging",
     "crates/store",
     "crates/explorer",
     "crates/cli",
+    "crates/desktop",
 ]
 
 [workspace.package]
@@ -18,6 +20,7 @@ description = "Sessions, presets and tabs for Windows 11 File Explorer"
 [workspace.dependencies]
 # Internal crates
 wxp-core = { path = "crates/core" }
+wxp-logging = { path = "crates/logging" }
 wxp-store = { path = "crates/store" }
 wxp-explorer = { path = "crates/explorer" }
 

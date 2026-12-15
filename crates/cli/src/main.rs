@@ -5,12 +5,13 @@ use wxp_store::Paths;
 
 mod cli;
 mod doctor;
-mod logging;
 mod os;
 mod platform;
 mod preset;
 mod restore_ui;
 mod session;
+
+const LOG_FILTER: &str = "wxp=info,wxp_core=info,wxp_store=info,wxp_explorer=info";
 
 fn main() -> ExitCode {
     platform::init();
@@ -28,7 +29,7 @@ fn run() -> anyhow::Result<ExitCode> {
 
     let paths = Paths::discover()?;
     paths.ensure()?;
-    let _log_guard = logging::init(&paths)?;
+    let _log_guard = wxp_logging::init(&paths, "wxp.log", LOG_FILTER)?;
 
     match arguments.command {
         cli::Command::Doctor { json } => {

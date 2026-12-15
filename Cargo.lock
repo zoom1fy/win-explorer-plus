@@ -932,13 +932,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
  "uuid",
  "windows",
  "winreg",
  "wxp-core",
  "wxp-explorer",
+ "wxp-logging",
  "wxp-store",
 ]
 
@@ -954,6 +953,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wxp-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tracing",
+ "windows",
+ "winreg",
+ "wxp-core",
+ "wxp-explorer",
+ "wxp-logging",
+ "wxp-store",
+]
+
+[[package]]
 name = "wxp-explorer"
 version = "0.1.0"
 dependencies = [
@@ -961,6 +974,17 @@ dependencies = [
  "uiautomation",
  "windows",
  "wxp-core",
+]
+
+[[package]]
+name = "wxp-logging"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "wxp-store",
 ]
 
 [[package]]
