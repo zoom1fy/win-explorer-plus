@@ -4,13 +4,14 @@ use clap::Parser;
 use wxp_store::Paths;
 
 mod cli;
-mod console;
 mod doctor;
 mod logging;
 mod os;
+mod platform;
+mod session;
 
 fn main() -> ExitCode {
-    console::init();
+    platform::init();
     match run() {
         Ok(code) => code,
         Err(error) => {
@@ -27,9 +28,12 @@ fn run() -> anyhow::Result<ExitCode> {
     paths.ensure()?;
     let _log_guard = logging::init(&paths)?;
 
-    let _com = wxp_explorer::ComGuard::init_sta()?;
-
     match arguments.command {
-        cli::Command::Doctor { json } => doctor::run(&paths, json),
+        cli::Command::Doctor { json } => {
+            // Diagnostics run on the main thread with an STA.
+            let _com = wxp_explorer::ComGuard::init_sta()?;
+            doctor::run(&paths, json)
+        }
+        cli::Command::Session { command } => session::run(&paths, command),
     }
 }
