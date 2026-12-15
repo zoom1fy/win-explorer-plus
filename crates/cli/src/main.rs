@@ -8,6 +8,8 @@ mod doctor;
 mod logging;
 mod os;
 mod platform;
+mod preset;
+mod restore_ui;
 mod session;
 
 fn main() -> ExitCode {
@@ -35,5 +37,6 @@ fn run() -> anyhow::Result<ExitCode> {
             doctor::run(&paths, json)
         }
         cli::Command::Session { command } => session::run(&paths, command),
+        cli::Command::Preset { command } => preset::run(&paths, command),
     }
 }

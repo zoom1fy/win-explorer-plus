@@ -23,6 +23,11 @@ pub enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// Save, list and restore named presets.
+    Preset {
+        #[command(subcommand)]
+        command: PresetCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -41,6 +46,12 @@ pub enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List the recent session snapshots (newest first).
+    History {
+        /// Print the entries as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Restore windows and tabs from a saved session.
     Restore {
         /// Session file to restore instead of the saved session.
@@ -54,5 +65,70 @@ pub enum SessionCommand {
         /// Do not ask for confirmation.
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PresetCommand {
+    /// Capture the current Explorer windows and tabs as a named preset.
+    Save {
+        /// Preset name (unique, case-insensitive, up to 120 characters).
+        name: String,
+    },
+    /// List saved presets.
+    List {
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a preset by name, full id or id prefix.
+    Show {
+        /// Preset name, id or id prefix (at least 4 hex characters).
+        query: String,
+        /// Print the raw JSON preset.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a preset.
+    Restore {
+        /// Preset name, id or id prefix.
+        query: String,
+        /// Print the restore plan without opening anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not touch window geometry.
+        #[arg(long)]
+        no_bounds: bool,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Rename a preset, keeping its id.
+    Rename {
+        /// Preset name, id or id prefix.
+        query: String,
+        /// New unique name.
+        new_name: String,
+    },
+    /// Delete a preset.
+    Rm {
+        /// Preset name, id or id prefix.
+        query: String,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Set or clear a tab alias inside a preset.
+    Alias {
+        /// Preset name, id or id prefix.
+        query: String,
+        /// Zero-based tab index across the preset (windows in order, tabs in order).
+        tab_index: usize,
+        /// New alias; `-` clears it.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        alias: Option<String>,
+        /// Clear the alias instead of setting one.
+        #[arg(long)]
+        clear: bool,
     },
 }
