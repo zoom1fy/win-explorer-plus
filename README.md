@@ -13,8 +13,8 @@
 | 0 | Каркас workspace, линты, CI, `wxp doctor` | ✅ готово |
 | 1 | Сессии: снимок и восстановление всех окон/вкладок | ✅ готово |
 | 2 | Пресеты: именованные наборы, CRUD, алиасы, история сессий | ✅ готово |
-| 3 | Трей, автозапуск, автоснимок | ⏳ следующая |
-| 4 | Палитра вкладок по хоткею | — |
+| 3 | Трей-приложение, автозапуск, автоснимок, восстановление после ребута | ✅ готово |
+| 4 | Палитра вкладок по хоткею и нормальный UI | ⏳ следующая |
 | 5 | Алиасы и оверлей-полоса | — |
 
 ## Требования
@@ -65,6 +65,36 @@ wxp preset alias <name|id> <tab-index> <alias|->   # алиас вкладки; 
 Настройка пути данных: переменная `WXP_DATA_DIR` (по умолчанию
 `%APPDATA%\WinExplorerPlus`).
 
+## Трей-приложение
+
+`wxp-desktop.exe` (`target\release\wxp-desktop.exe`) живёт в области уведомлений:
+
+* **правый клик** по иконке — меню: «Restore last session», «Save current session»,
+  «Save current as preset» (имя `Preset YYYY-MM-DD HH-MM-SS`), список пресетов
+  (клик — восстановить), «Settings…», «Exit»;
+* **левый клик** — окно настроек (галочки «Start with Windows (tray)» и
+  «Autosave the session in the background», кнопки OK / Cancel);
+* **один экземпляр**: второй запуск не создаёт второй процесс, а открывает
+  настройки уже запущенного приложения;
+* **автозапуск**: `wxp-desktop.exe --background`; галочка в настройках пишет
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` значение `WinExplorerPlus`;
+* **автоснимок**: раз в секунду проверяет окна Explorer и после 500 мс
+  стабильности сохраняет `session.json` (история — последние 5 в `sessions/`);
+  пустой список окон (например, при перезапуске Explorer) снимок не затирает;
+* **после ребута**: если `session.json` снят до текущей загрузки системы, при
+  старте спрашивает «Restore the previous session?» (Yes/No) и без согласия
+  ничего не открывает;
+* **прогресс**: во время восстановления подсказка значка показывает
+  `Restoring: window 1/2 — tab 3/5`, по завершении приходит уведомление;
+* **настройки** (`%APPDATA%\WinExplorerPlus\settings.json`):
+  `autosave.enabled`, `autosave.poll_interval_ms` (1000), `autosave.debounce_ms`
+  (500), `startup.prompt_restore` (true); значения вне разумных границ
+  клампятся, битый JSON уходит в `corrupt/` и заменяется дефолтами;
+* **выход**: «Exit» в меню или `WM_CLOSE` скрытому окну класса `WxpTrayWindow`;
+* логи: `%APPDATA%\WinExplorerPlus\logs\wxp-desktop.log.YYYY-MM-DD`.
+
+Иконка трея пока стандартная (`IDI_APPLICATION`); собственный значок — в фазе 4.
+
 ## Тесты
 
 ```powershell
@@ -80,9 +110,11 @@ cargo test -p wxp-explorer --features integration --test session_roundtrip -- --
 ```
 crates/
   core/       домен, порты, сценарии (без Windows и без I/O)
-  store/      JSON-хранилище, атомарная запись, schema
+  logging/    общий init tracing для бинарей (файл + stderr)
+  store/      JSON-хранилище, атомарная запись, schema, настройки
   explorer/   COM + UI Automation + Win32
-  cli/        бинарь wxp (композиционный корень)
+  cli/        бинарь wxp (сессии, пресеты, диагностика)
+  desktop/    бинарь wxp-desktop (трей, автозапуск, автоснимок, настройки)
 docs/
   research.md     исследование и проверенные факты
   architecture.md границы, модель, потоки, тесты

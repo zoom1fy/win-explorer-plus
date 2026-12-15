@@ -77,6 +77,31 @@
 * `session history` показывает ring (новые первыми), `--json` отдаёт массив записей;
 * stderr по умолчанию показывает только предупреждения (`warn`), info/debug пишутся в файл; `RUST_LOG` переопределяет оба фильтра.
 
+## Фаза 3 — 2026-12-15
+
+| Метрика | Значение | Как измерено |
+|---|---|---|
+| Размер `wxp-desktop.exe` (release) | **1.04 МБ** | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp.exe` (release) | 1.28 МБ | не изменился |
+| Unit-тесты | **91** (core 52, explorer 4, store 31, desktop 4) | `cargo test --workspace` |
+| Интеграционный тест (3 вкладки) | 1 passed, ~10 с | `session_roundtrip --ignored` |
+| Память трея (idle) | **23.5 МБ working set / 7.1 МБ private** | `Get-Process` через 4 с после старта |
+| Idle CPU | **78 мс за 10 с** = 0.8% одного ядра (0.03% от 28 логических ядер) | `TotalProcessorTime` |
+| Потоки / handles | 12 / 247 | `Get-Process` |
+| Первый автоснимок | через ~2.3 с после старта (poll 1 с + debounce 0.5 с) | метки времени в `wxp-desktop.log` |
+| Автоснимок при изменении | 2 окна при открытом временном окне → 1 окно после закрытия; история 3 записи | `wxp session show --json` / `session history --json` |
+
+Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временная папка, реальные данные не затронуты):
+
+* **старт**: процесс жив, скрытое окно `WxpTrayWindow` создано, `settings.json` создан с дефолтами, пишется `logs\wxp-desktop.log.*`, появились `session.json` и первая запись в `sessions/`;
+* **автоснимок**: временное окно, открытое через `wxp session restore`, через ~3–4 с попало в `session.json` (2 окна, вкладки временного окна и окна пользователя); после закрытия окна снимок вернулся к 1 окну; в истории 3 записи;
+* **single instance**: второй запуск завершился с кодом 0, остался один процесс `wxp-desktop`, первый открыл окно настроек `WinExplorer+ Settings` (класс `WxpSettingsWindow`, 496×249); UIA видит оба чекбокса и кнопки OK/Cancel;
+* **настройки**: переключение «Autosave the session in the background» через UIA + OK меняет `settings.json` (On → Off → On) и закрывает окно; значение `WinExplorerPlus` в `HKCU\...\Run` не создавалось (автозапуск не трогали);
+* **восстановление после «ребута»**: `session.json` со старым `captured_at` → при старте появляется диалог `WinExplorer+` с вопросом «Restore the previous session (1 window(s), 1 tab(s))?» и кнопками Да/Нет; нажатие «Да» восстановило окно `C:\Windows` (1 вкладка), автоснимок зафиксировал 2 окна / 3 вкладки; окно закрыто через UIA;
+* **выход**: `WM_CLOSE` скрытому окну `WxpTrayWindow` → процесс завершился, временные папки удалены, на рабочем столе осталось только окно пользователя.
+
+Не автоматизировано (покрыто юнит-тестами/кодом): клики по popup-меню трея (пункты вызывают те же сервисы, что проверены через CLI и UIA-действия), переключение галочки автозапуска в реестре (чтобы не менять HKCU во время теста; `command_line()` покрыт юнит-тестом), визуальный вид иконки трея (стандартная `IDI_APPLICATION`).
+
 ## Как повторить
 
 ```powershell
@@ -88,4 +113,9 @@ $env:RUST_LOG = "wxp_explorer=debug,wxp=info"
 .\target\release\wxp.exe session show
 .\target\release\wxp.exe session restore --dry-run
 cargo test -p wxp-explorer --features integration --test session_roundtrip -- --ignored --nocapture
+
+# tray app against an isolated data directory
+$env:WXP_DATA_DIR = "$env:TEMP\wxp-desktop-check"
+.\target\release\wxp-desktop.exe
+# second launch opens settings of the running instance; exit by posting WM_CLOSE to class WxpTrayWindow
 ```

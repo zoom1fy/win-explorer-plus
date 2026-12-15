@@ -47,5 +47,12 @@ Key non-negotiables:
 
 ## Current phase
 
-Phase 0, phase 1 (sessions) and phase 2 (presets, tab aliases, session history)
-are complete. Next: phase 3 — tray, autosave and startup (see `docs/roadmap.md`).
+Phase 0 (foundation), phase 1 (sessions), phase 2 (presets, aliases, history) and
+phase 3 (`wxp-desktop`: tray, autostart, autosave, settings, post-reboot restore
+prompt, shared `wxp-logging`) are complete.
+Next: phase 4 — palette and proper UI (see `docs/roadmap.md`).
+
+The desktop app is a Windows-subsystem binary (`crates/desktop`); its pure logic
+(autosave tracker, startup prompt condition, autostart command line, settings
+sanitizing) is unit-tested, while Win32 windows are verified live with
+`WXP_DATA_DIR` pointing to a temporary directory.

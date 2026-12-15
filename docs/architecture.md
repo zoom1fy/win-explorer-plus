@@ -47,6 +47,7 @@
 * `core` не зависит ни от чего, кроме `serde`, `thiserror`, `uuid` и фасада `tracing` (только события и спаны, без I/O).
 * `store` и `explorer` зависят только от `core`.
 * `cli`/`desktop` зависят от всех и являются **единственным** местом, где создаются конкретные реализации.
+* `logging` — общий `tracing` init для бинарей (файл + stderr), зависит только от `store` (пути).
 * `windows` (крейт) не протекает в `core`: на границе — newtype'ы `WindowHandle`, `TabSlot`.
 
 Cargo workspace:
@@ -64,9 +65,11 @@ win-explorer-plus/
 │  └─ roadmap.md
 ├─ crates/
 │  ├─ core/                  # wxp-core
+│  ├─ logging/               # wxp-logging (общий init tracing)
 │  ├─ store/                 # wxp-store
 │  ├─ explorer/              # wxp-explorer
-│  └─ cli/                   # wxp-cli  (бинарь `wxp`)
+│  ├─ cli/                   # wxp-cli     (бинарь `wxp`)
+│  └─ desktop/               # wxp-desktop (бинарь `wxp-desktop`)
 └─ xtask/                    # позже: сборка манифеста, релиз (опционально)
 ```
 
@@ -303,6 +306,12 @@ hex-префикс UUID (дефисы игнорируются, минимум 4
 Дубли имён (без учёта регистра) запрещены в `save_current` и `rename`.
 `set_alias` принимает сквозной 0-based индекс вкладки по всему пресету.
 
+Автоснимок: `AutosaveTracker` (чистая машина состояний, время передаётся снаружи) сравнивает
+снимок с последним сохранённым, игнорирует пустой список окон и возвращает `Save` только после
+`debounce` стабильности. Поток-монитор в `desktop` опрашивает Explorer с `poll_interval`,
+обновляет строку статуса трея и сохраняет снимок через `FileSessionStore`; во время действий
+пользователя (restore/save) монитор приостановлен флагом `busy`.
+
 ### 5.1. Планировщик восстановления (чистый)
 
 ```rust
@@ -493,7 +502,9 @@ write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  re
 * пресет валидируется при записи и при чтении; невалидный или нечитаемый файл уходит в `corrupt/`, `list` продолжает работать с остальными;
 * запрет дублей имён пресетов — на уровне сервиса, не хранилища (сравнение без учёта регистра после trim);
 * история сессий: `save()` пишет копию в `sessions/<millis>-<seq>.json` и удаляет самые старые файлы, оставляя 5 (`SESSION_HISTORY_LIMIT`); `history()` возвращает записи от новых к старым и пропускает нечитаемые файлы;
-* один писатель: пока это CLI; named mutex `Global\WinExplorerPlus.Store` появится вместе с фоновым трей-приложением в фазе 3.
+* один писатель: `cli` и `desktop` могут писать одновременно (например, `wxp preset save` при
+  запущенном трее); запись атомарна, побеждает последний. Named mutex вокруг записи не вводили —
+  вернёмся к этому, если появятся конкурентные сценарии, где «последний победитель» недостаточно;
 
 ### 7.4. Скорость
 
@@ -503,19 +514,36 @@ write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  re
 
 ---
 
-## 8. Платформа (появится в M3)
+## 8. Платформа: трей-приложение (`wxp-desktop`)
 
 ```
-wxp-platform/ (или модуль в desktop)
-├─ single_instance.rs   // CreateMutexW + активация окна
-├─ hotkey.rs            // RegisterHotKey + WM_HOTKEY
-├─ tray.rs              // Shell_NotifyIconW, меню, иконка
-├─ autostart.rs         // HKCU\...\Run, флаг --background
-├─ win_event.rs         // SetWinEventHook: create/destroy/move/foreground
-└─ dwm.rs               // Mica, corners, dark mode
+crates/desktop/src/
+├─ main.rs            // windows-subsystem бинарь: DPI awareness, single instance (named mutex),
+│                     // регистрация сообщения «показать настройки», скрытое окно трея, message loop
+├─ app.rs             // App (GWLP_USERDATA): меню трея, команды, фоновые действия
+│                     // (restore/save/preset), настройки, startup-prompt, tray_wnd_proc
+├─ monitor.rs         // поток автоснимка: poll → AutosaveTracker → session.json, статус трея
+├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
+├─ settings_window.rs // простое Win32-окно настроек (чекбоксы autostart/autosave, OK/Cancel)
+├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
+├─ status.rs          // потокобезопасная строка статуса + PostMessage(WM_APP_STATUS)
+├─ messages.rs        // WM_APP_* идентификаторы
+└─ win.rs             // wide(), HWND ↔ isize
 ```
 
-Отдельный крейт создаём, когда появится второй потребитель (tray + UI). До этого — модули в `cli`/`desktop`.
+* Долгие операции (восстановление, сохранение) идут в отдельных потоках через
+  `Arc<ExplorerClient>`; флаг `busy` (compare_exchange + RAII-guard) не даёт запускать их
+  параллельно и приостанавливает автоснимок. UI-поток не блокируется.
+* Потоки общаются с окном трея только через `PostMessageW`: `WM_APP_STATUS` (обновить
+  tooltip из общей строки), `WM_APP_NOTIFY` (показать уведомление; указатель на
+  `Box<NotifyPayload>` передаётся через lParam и освобождается в WndProc), `WM_APP_TRAY`
+  (клик по иконке), `WM_APP_PROMPT_RESTORE` (стартовый вопрос после ребута).
+* `settings.json` (`wxp_store::Settings`): `autosave.{enabled, poll_interval_ms, debounce_ms}`,
+  `startup.prompt_restore`; значения клампятся (`MIN_POLL_INTERVAL_MS`..`MAX_INTERVAL_MS`),
+  битый JSON уходит в `corrupt/` и заменяется дефолтами. Галочка autostart читает/пишет
+  реестр, а не `settings.json`.
+* Трей-иконка — стандартная `IDI_APPLICATION`; собственный значок и горячие клавиши
+  (`RegisterHotKey`, палитра) — фаза 4.
 
 ---
 
