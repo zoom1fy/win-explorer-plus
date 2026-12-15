@@ -124,6 +124,24 @@ impl Worker {
         Ok(tabs)
     }
 
+    pub(crate) fn tab_bounds(
+        &mut self,
+        window: WindowHandle,
+    ) -> Result<Vec<(u32, PixelRect)>, ExplorerError> {
+        let started = Instant::now();
+        if !win32::is_window(window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        let bounds = self.uia()?.tab_bounds(window.get())?;
+        tracing::debug!(
+            window = %window,
+            tabs = bounds.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "read tab bounds"
+        );
+        Ok(bounds)
+    }
+
     pub(crate) fn active_tab(
         &mut self,
         window: WindowHandle,

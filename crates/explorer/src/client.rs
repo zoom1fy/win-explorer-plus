@@ -9,6 +9,13 @@ use wxp_core::{
 
 use crate::worker::Worker;
 
+/// Screen rectangle of one tab item inside an Explorer window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabBounds {
+    pub slot: TabSlot,
+    pub bounds: PixelRect,
+}
+
 type Job = Box<dyn FnOnce(&mut Worker) + Send + 'static>;
 
 enum Message {
@@ -77,6 +84,21 @@ impl ExplorerClient {
     /// Used by tests and diagnostics to clean up scratch windows.
     pub fn close_window(&self, window: WindowHandle) -> Result<(), ExplorerError> {
         self.call(move |worker| worker.close_window(window))
+    }
+
+    /// Screen rectangles of the tabs of `window`, read through UI Automation.
+    ///
+    /// Not part of the core `Explorer` port: used by the desktop alias
+    /// tooltip and future overlay UI.
+    pub fn tab_bounds(&self, window: WindowHandle) -> Result<Vec<TabBounds>, ExplorerError> {
+        let bounds = self.call(move |worker| worker.tab_bounds(window))?;
+        Ok(bounds
+            .into_iter()
+            .map(|(index, bounds)| TabBounds {
+                slot: TabSlot { window, index },
+                bounds,
+            })
+            .collect())
     }
 
     fn call<T, F>(&self, action: F) -> Result<T, ExplorerError>

@@ -12,6 +12,6 @@ mod uia;
 mod win32;
 mod worker;
 
-pub use client::ExplorerClient;
+pub use client::{ExplorerClient, TabBounds};
 pub use com::ComGuard;
 pub use probe::{Probe, ProbeWindow, UiaProbe, probe};

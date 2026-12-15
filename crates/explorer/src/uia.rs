@@ -50,6 +50,33 @@ impl Uia {
         })
     }
 
+    /// Screen rectangles of the tab items, in strip order.
+    pub(crate) fn tab_bounds(
+        &mut self,
+        handle: isize,
+    ) -> Result<Vec<(u32, wxp_core::PixelRect)>, ExplorerError> {
+        self.with_tab_view(handle, "tab_bounds", |automation, tab_view| {
+            let items = tab_items(automation, tab_view, "tab_bounds")?;
+            let mut bounds = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let rect = item.get_bounding_rectangle().map_err(|error| {
+                    ExplorerError::uia("tab_bounds: bounding_rectangle", error.to_string())
+                })?;
+                let width = rect.get_right() - rect.get_left();
+                let height = rect.get_bottom() - rect.get_top();
+                if let Ok(area) = wxp_core::PixelRect::new(
+                    rect.get_left(),
+                    rect.get_top(),
+                    width.max(1),
+                    height.max(1),
+                ) {
+                    bounds.push((index as u32, area));
+                }
+            }
+            Ok(bounds)
+        })
+    }
+
     pub(crate) fn add_tab(&mut self, handle: isize) -> Result<(), ExplorerError> {
         self.with_tab_view(handle, "add_tab", |automation, tab_view| {
             let button = find_by_automation_id(automation, tab_view, ADD_BUTTON_ID, "add_tab")?;
