@@ -664,6 +664,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "uiautomation"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d00c32636e32e0a0b30f663c60958defd68b5df1622ed3640b4fe2e1aa2734dc"
+dependencies = [
+ "uiautomation_derive",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "uiautomation_derive"
+version = "0.7.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8baf05e7430496612b91bca9ccf94a26898bef3500d0488efe0e9543327f928e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -926,6 +948,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 
@@ -934,6 +957,7 @@ name = "wxp-explorer"
 version = "0.1.0"
 dependencies = [
  "tracing",
+ "uiautomation",
  "windows",
  "wxp-core",
 ]

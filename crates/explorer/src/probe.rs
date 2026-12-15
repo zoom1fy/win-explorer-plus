@@ -2,13 +2,11 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
-use windows::Win32::UI::Shell::{IShellWindows, IWebBrowser2, ShellWindows};
-use windows::core::Interface;
 use wxp_core::{ExplorerError, WindowHandle};
 
+use crate::com::{self, ShellEntry};
 use crate::win32;
 
 /// One Explorer window as seen by the diagnostic probe.
@@ -53,15 +51,15 @@ impl Probe {
 /// closes or navigates anything.
 pub fn probe() -> Result<Probe, ExplorerError> {
     let started = Instant::now();
-    let entries = shell_entries()?;
+    let entries = com::shell_entries()?;
     let shell_elapsed = started.elapsed();
 
     let windows = group_entries(entries)
         .into_iter()
-        .filter_map(|(handle, tabs, title)| {
+        .filter_map(|(handle, tabs)| {
             Some(ProbeWindow {
                 handle: WindowHandle::new(handle)?,
-                title,
+                title: win32::window_title(handle),
                 tabs,
                 visible: win32::is_visible(handle),
             })
@@ -75,55 +73,16 @@ pub fn probe() -> Result<Probe, ExplorerError> {
     })
 }
 
-struct ShellEntry {
-    handle: isize,
-    title: String,
-}
-
-fn shell_entries() -> Result<Vec<ShellEntry>, ExplorerError> {
-    // SAFETY: COM is initialized by the caller; `ShellWindows` is an in-process
-    // coclass and every returned interface is released by the local bindings.
-    let windows: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }
-        .map_err(|error| ExplorerError::com("CoCreateInstance(ShellWindows)", error.code().0))?;
-
-    // SAFETY: `windows` is a valid interface pointer.
-    let count = unsafe { windows.Count() }
-        .map_err(|error| ExplorerError::com("IShellWindows::Count", error.code().0))?;
-
-    let mut entries = Vec::with_capacity(count.max(0) as usize);
-    for index in 0..count {
-        let item = VARIANT::from(index);
-        // SAFETY: `index` is within `0..count`.
-        let dispatch = unsafe { windows.Item(&item) }
-            .map_err(|error| ExplorerError::com("IShellWindows::Item", error.code().0))?;
-        let browser: IWebBrowser2 = dispatch
-            .cast()
-            .map_err(|error| ExplorerError::com("IDispatch::cast(IWebBrowser2)", error.code().0))?;
-        // SAFETY: `browser` is a valid interface pointer.
-        let handle = unsafe { browser.HWND() }
-            .map_err(|error| ExplorerError::com("IWebBrowser2::HWND", error.code().0))?;
-        let handle = handle.0;
-        if handle == 0 {
-            continue;
-        }
-        entries.push(ShellEntry {
-            handle,
-            title: win32::window_title(handle),
-        });
-    }
-    Ok(entries)
-}
-
 /// Groups shell-browser entries by top-level window, preserving first-seen order.
-fn group_entries(entries: Vec<ShellEntry>) -> Vec<(isize, usize, String)> {
+fn group_entries(entries: Vec<ShellEntry>) -> Vec<(isize, usize)> {
     let mut order = Vec::new();
-    let mut grouped: HashMap<isize, (usize, String)> = HashMap::new();
+    let mut counts: HashMap<isize, usize> = HashMap::new();
 
     for entry in entries {
-        match grouped.entry(entry.handle) {
-            Entry::Occupied(mut occupied) => occupied.get_mut().0 += 1,
+        match counts.entry(entry.handle) {
+            Entry::Occupied(mut occupied) => *occupied.get_mut() += 1,
             Entry::Vacant(vacant) => {
-                vacant.insert((1, entry.title));
+                vacant.insert(1);
                 order.push(entry.handle);
             }
         }
@@ -131,11 +90,7 @@ fn group_entries(entries: Vec<ShellEntry>) -> Vec<(isize, usize, String)> {
 
     order
         .into_iter()
-        .filter_map(|handle| {
-            grouped
-                .remove(&handle)
-                .map(|(tabs, title)| (handle, tabs, title))
-        })
+        .filter_map(|handle| counts.remove(&handle).map(|tabs| (handle, tabs)))
         .collect()
 }
 
@@ -164,25 +119,18 @@ fn uia_probe() -> UiaProbe {
 mod tests {
     use super::*;
 
-    fn entry(handle: isize, title: &str) -> ShellEntry {
+    fn entry(handle: isize) -> ShellEntry {
         ShellEntry {
             handle,
-            title: title.to_owned(),
+            name: String::new(),
+            location: None,
         }
     }
 
     #[test]
     fn groups_tabs_by_window_and_keeps_order() {
-        let grouped = group_entries(vec![
-            entry(2, "second"),
-            entry(1, "first"),
-            entry(2, "second"),
-            entry(2, "second"),
-        ]);
-        assert_eq!(
-            grouped,
-            vec![(2, 3, "second".to_owned()), (1, 1, "first".to_owned())]
-        );
+        let grouped = group_entries(vec![entry(2), entry(1), entry(2), entry(2)]);
+        assert_eq!(grouped, vec![(2, 3), (1, 1)]);
     }
 
     #[test]

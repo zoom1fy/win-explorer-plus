@@ -1,12 +1,17 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 //! Windows adapter: Explorer windows and tabs via COM, UI Automation and Win32.
 //!
-//! Phase 0 exposes only diagnostics ([`probe`]); the full [`wxp_core::Explorer`]
-//! implementation lands in phase 1 on top of the same primitives.
+//! * [`probe`] — read-only diagnostics used by `wxp doctor` on the calling STA thread;
+//! * [`ExplorerClient`] — the production [`wxp_core::Explorer`] implementation:
+//!   every COM/UIA/Win32 call runs on a dedicated MTA worker thread.
 
+mod client;
 mod com;
 mod probe;
+mod uia;
 mod win32;
+mod worker;
 
+pub use client::ExplorerClient;
 pub use com::ComGuard;
 pub use probe::{Probe, ProbeWindow, UiaProbe, probe};

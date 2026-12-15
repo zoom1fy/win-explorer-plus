@@ -1,0 +1,319 @@
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use wxp_core::{
+    Environment, ExplorerError, Location, ObservedTab, PixelRect, Placement, TabSlot, WindowHandle,
+    WindowInfo,
+};
+
+use crate::com::{self, ComGuard};
+use crate::uia::Uia;
+use crate::win32;
+
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(5);
+const TAB_TIMEOUT: Duration = Duration::from_secs(4);
+const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(4);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const NAVIGATE_RETRY_INTERVAL: Duration = Duration::from_millis(80);
+/// `HRESULT_FROM_WIN32(ERROR_BUSY)`: a freshly created tab is still loading its
+/// start page, so `Navigate2` can transiently fail with "resource in use".
+const ERROR_BUSY_HRESULT: i32 = 0x8007_00AAu32 as i32;
+/// `explorer.exe /n,<path>` forces a new window at a neutral, always-existing folder.
+const NEW_WINDOW_ARGUMENT: &str = r"/n,C:\Windows";
+
+/// State that lives on the dedicated MTA worker thread.
+///
+/// Field order matters: `uia` holds COM interfaces and must be dropped
+/// *before* `_com` calls `CoUninitialize`.
+pub(crate) struct Worker {
+    uia: Option<Uia>,
+    _com: ComGuard,
+}
+
+impl Worker {
+    pub(crate) fn new() -> Result<Self, ExplorerError> {
+        let com = ComGuard::init_mta()?;
+        let uia = match Uia::new() {
+            Ok(uia) => Some(uia),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "UI Automation is unavailable; tab actions and active tab detection will fail"
+                );
+                None
+            }
+        };
+        Ok(Self { uia, _com: com })
+    }
+
+    fn uia(&mut self) -> Result<&mut Uia, ExplorerError> {
+        self.uia.as_mut().ok_or(ExplorerError::UiaUnavailable)
+    }
+
+    pub(crate) fn windows(&mut self) -> Result<Vec<WindowInfo>, ExplorerError> {
+        let started = Instant::now();
+        let entries = com::shell_entries()?;
+        let with_browsers: HashSet<isize> = entries.iter().map(|entry| entry.handle).collect();
+        let mut windows = Vec::new();
+
+        for handle in win32::enum_explorer_windows() {
+            if !with_browsers.contains(&handle) {
+                continue;
+            }
+            let Some(window) = WindowHandle::new(handle) else {
+                continue;
+            };
+            let placement = win32::placement(handle);
+            let bounds = match placement {
+                Placement::Minimized => {
+                    win32::normal_bounds(handle).or_else(|| win32::window_rect(handle))
+                }
+                _ => win32::window_rect(handle).or_else(|| win32::normal_bounds(handle)),
+            };
+            let Some(bounds) = bounds else {
+                continue;
+            };
+            windows.push(WindowInfo {
+                handle: window,
+                bounds,
+                placement,
+                monitor: win32::monitor_id_for_window(handle),
+                title: win32::window_title(handle),
+            });
+        }
+
+        tracing::debug!(
+            windows = windows.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "enumerated Explorer windows"
+        );
+        Ok(windows)
+    }
+
+    pub(crate) fn tabs(&mut self, window: WindowHandle) -> Result<Vec<ObservedTab>, ExplorerError> {
+        let started = Instant::now();
+        if !win32::is_window(window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        let entries = com::shell_entries()?;
+        let mut tabs = Vec::new();
+        for (index, entry) in entries
+            .into_iter()
+            .filter(|entry| entry.handle == window.get())
+            .enumerate()
+        {
+            let Some(location) = entry.location else {
+                tracing::warn!(window = %window, index, "skipping a tab with an unsupported location");
+                continue;
+            };
+            tabs.push(ObservedTab {
+                slot: TabSlot {
+                    window,
+                    index: index as u32,
+                },
+                location,
+                title: entry.name,
+            });
+        }
+        tracing::debug!(
+            window = %window,
+            tabs = tabs.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "read window tabs"
+        );
+        Ok(tabs)
+    }
+
+    pub(crate) fn active_tab(
+        &mut self,
+        window: WindowHandle,
+    ) -> Result<Option<usize>, ExplorerError> {
+        let started = Instant::now();
+        if !win32::is_window(window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        let active = match self.uia.as_mut() {
+            Some(uia) => match uia.active_tab(window.get()) {
+                Ok(active) => active,
+                Err(error) => {
+                    // Minimized windows may not expose their XAML tab strip.
+                    // The active tab is a hint, never a reason to fail a capture.
+                    tracing::debug!(
+                        window = %window,
+                        %error,
+                        "active tab is unavailable; using None"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        tracing::debug!(
+            window = %window,
+            active = ?active,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "read active tab"
+        );
+        Ok(active)
+    }
+
+    pub(crate) fn open_window(&mut self) -> Result<WindowHandle, ExplorerError> {
+        let started = Instant::now();
+        let before: HashSet<isize> = win32::enum_explorer_windows().into_iter().collect();
+        std::process::Command::new("explorer.exe")
+            .arg(NEW_WINDOW_ARGUMENT)
+            .spawn()
+            .map_err(|error| {
+                ExplorerError::Other(format!("failed to launch explorer.exe: {error}"))
+            })?;
+
+        let deadline = Instant::now() + WINDOW_TIMEOUT;
+        loop {
+            let candidates: Vec<isize> = win32::enum_explorer_windows()
+                .into_iter()
+                .filter(|handle| !before.contains(handle))
+                .collect();
+            for handle in candidates {
+                if self.tab_count(handle)? > 0 {
+                    let window = WindowHandle::new(handle).ok_or_else(|| {
+                        ExplorerError::Other("Explorer returned a null window handle".to_owned())
+                    })?;
+                    tracing::debug!(
+                        window = %window,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "opened Explorer window"
+                    );
+                    return Ok(window);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(ExplorerError::Timeout {
+                    op: "open_window",
+                    ms: WINDOW_TIMEOUT.as_millis() as u64,
+                });
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    pub(crate) fn open_tab(&mut self, window: WindowHandle) -> Result<TabSlot, ExplorerError> {
+        let started = Instant::now();
+        if !win32::is_window(window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        let before = self.tab_count(window.get())?;
+        self.uia()?.add_tab(window.get())?;
+
+        let deadline = Instant::now() + TAB_TIMEOUT;
+        loop {
+            if self.tab_count(window.get())? > before {
+                let slot = TabSlot {
+                    window,
+                    index: before as u32,
+                };
+                tracing::debug!(
+                    window = %window,
+                    index = slot.index,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "opened tab"
+                );
+                return Ok(slot);
+            }
+            if Instant::now() >= deadline {
+                return Err(ExplorerError::Timeout {
+                    op: "open_tab",
+                    ms: TAB_TIMEOUT.as_millis() as u64,
+                });
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    pub(crate) fn navigate(
+        &mut self,
+        slot: TabSlot,
+        location: &Location,
+    ) -> Result<(), ExplorerError> {
+        if !win32::is_window(slot.window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        if let Location::Path(path) = location {
+            if !path.exists() {
+                return Err(ExplorerError::PathNotFound(path.display().to_string()));
+            }
+        }
+
+        let started = Instant::now();
+        loop {
+            match com::navigate_tab(slot.window.get(), slot.index, location) {
+                Ok(()) => return Ok(()),
+                Err(ExplorerError::Com { hresult, .. })
+                    if hresult == ERROR_BUSY_HRESULT && started.elapsed() < NAVIGATE_TIMEOUT =>
+                {
+                    tracing::debug!(
+                        window = %slot.window,
+                        index = slot.index,
+                        "tab is busy, retrying navigation"
+                    );
+                    std::thread::sleep(NAVIGATE_RETRY_INTERVAL);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub(crate) fn activate(&mut self, slot: TabSlot) -> Result<(), ExplorerError> {
+        if !win32::is_window(slot.window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        self.uia()?.select_tab(slot.window.get(), slot.index)
+    }
+
+    pub(crate) fn close(&mut self, slot: TabSlot) -> Result<(), ExplorerError> {
+        if !win32::is_window(slot.window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        self.uia()?.close_tab(slot.window.get(), slot.index)
+    }
+
+    pub(crate) fn set_bounds(
+        &mut self,
+        window: WindowHandle,
+        rect: PixelRect,
+        placement: Placement,
+    ) -> Result<(), ExplorerError> {
+        if !win32::is_window(window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        win32::set_bounds(window.get(), rect, placement)
+    }
+
+    pub(crate) fn close_window(&mut self, window: WindowHandle) -> Result<(), ExplorerError> {
+        if !win32::is_window(window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        self.uia()?.close_window(window.get())
+    }
+
+    pub(crate) fn focus_window(&mut self, window: WindowHandle) -> Result<(), ExplorerError> {
+        win32::focus(window.get())
+    }
+
+    pub(crate) fn environment(&mut self) -> Result<Environment, ExplorerError> {
+        let started = Instant::now();
+        let environment = win32::environment();
+        tracing::debug!(
+            monitors = environment.monitors.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "queried monitors"
+        );
+        Ok(environment)
+    }
+
+    fn tab_count(&self, handle: isize) -> Result<usize, ExplorerError> {
+        Ok(com::shell_handles()?
+            .into_iter()
+            .filter(|shell_handle| *shell_handle == handle)
+            .count())
+    }
+}
