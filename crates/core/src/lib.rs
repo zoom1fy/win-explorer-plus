@@ -1,0 +1,18 @@
+#![forbid(unsafe_code)]
+//! Domain model, ports and application services for WinExplorer+.
+//!
+//! This crate is platform independent on purpose: it must not depend on the
+//! `windows` crate, perform I/O or know anything about UI toolkits. Everything
+//! that touches the operating system lives in adapter crates (`wxp-explorer`,
+//! `wxp-store`).
+
+pub mod domain;
+pub mod ports;
+pub mod services;
+
+pub use domain::{
+    Environment, Location, LocationKind, MAX_LABEL_CHARS, MonitorId, MonitorInfo, ObservedTab,
+    PixelRect, Placement, Preset, PresetMeta, SCHEMA_VERSION, SessionSnapshot, SessionSource,
+    TabSlot, TabSnapshot, WindowHandle, WindowInfo, WindowSnapshot,
+};
+pub use ports::{Explorer, ExplorerError, PresetStore, SessionStore, StoreError};
