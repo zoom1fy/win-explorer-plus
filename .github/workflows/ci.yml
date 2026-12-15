@@ -35,6 +35,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy (integration test)
+        run: cargo clippy -p wxp-explorer --features integration --all-targets -- -D warnings
+
       - name: Test
         run: cargo test --workspace
 
