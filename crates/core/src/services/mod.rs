@@ -4,16 +4,18 @@
 //! contain no operating-system code:
 //!
 //! * [`SessionService`] — capture and restore a full session;
+//! * [`PresetService`] — named presets: save/list/resolve/rename/delete/alias/restore;
 //! * [`plan_restore`] — pure restore planning (geometry, clamping, validation);
-//! * [`restore_windows`] — shared restore routine used by sessions and, in
-//!   phase 2, presets.
+//! * [`restore_windows`] — shared restore routine used by sessions and presets.
 
+mod preset;
 mod restore;
 mod session;
 
 #[cfg(test)]
 mod test_support;
 
+pub use preset::{PresetError, PresetService};
 pub use restore::{
     PlannedWindow, RestoreFailure, RestorePlan, RestorePolicy, RestoreReport, RestoreSink,
     RestoreStage, RestoreWarning, plan_restore, restore_windows,

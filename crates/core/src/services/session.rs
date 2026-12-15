@@ -25,6 +25,60 @@ pub enum SessionError {
     NothingToRestore,
 }
 
+/// Captures the current Explorer state into a snapshot.
+///
+/// Windows that disappear mid-capture are skipped with a warning; a window
+/// whose active tab cannot be determined (for example a minimized one) falls
+/// back to tab 0.
+pub(crate) fn capture_snapshot(
+    explorer: &dyn Explorer,
+    source: SessionSource,
+    captured_at: UnixSeconds,
+) -> Result<SessionSnapshot, SessionError> {
+    let windows = explorer.windows()?;
+    let mut snapshots = Vec::with_capacity(windows.len());
+
+    for window in windows {
+        let observed = match explorer.tabs(window.handle) {
+            Ok(tabs) => tabs,
+            Err(ExplorerError::WindowGone) => {
+                tracing::warn!(
+                    handle = %window.handle,
+                    "skipping a window that closed during capture"
+                );
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if observed.is_empty() {
+            tracing::warn!(handle = %window.handle, "skipping a window without tabs");
+            continue;
+        }
+        let active = explorer
+            .active_tab(window.handle)?
+            .unwrap_or(0)
+            .min(observed.len() - 1);
+        let tabs: Vec<TabSnapshot> = observed
+            .into_iter()
+            .map(|tab| TabSnapshot::new(tab.location, tab.title))
+            .collect();
+        snapshots.push(WindowSnapshot::new(tabs, active)?.with_geometry(
+            Some(window.bounds),
+            window.placement,
+            window.monitor,
+        ));
+    }
+
+    Ok(SessionSnapshot::new(source, snapshots, captured_at)?)
+}
+
+pub(crate) fn unix_now() -> UnixSeconds {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as UnixSeconds)
+        .unwrap_or(0)
+}
+
 /// Captures and restores Explorer sessions.
 pub struct SessionService<'a> {
     explorer: &'a dyn Explorer,
@@ -38,7 +92,7 @@ impl<'a> SessionService<'a> {
 
     /// Captures the current session and persists it as `session.json`.
     pub fn capture(&self, source: SessionSource) -> Result<SessionSnapshot, SessionError> {
-        let snapshot = self.snapshot(source, unix_now())?;
+        let snapshot = capture_snapshot(self.explorer, source, unix_now())?;
         self.store.save(&snapshot)?;
         tracing::info!(
             windows = snapshot.windows.len(),
@@ -57,43 +111,7 @@ impl<'a> SessionService<'a> {
         source: SessionSource,
         captured_at: UnixSeconds,
     ) -> Result<SessionSnapshot, SessionError> {
-        let windows = self.explorer.windows()?;
-        let mut snapshots = Vec::with_capacity(windows.len());
-
-        for window in windows {
-            let observed = match self.explorer.tabs(window.handle) {
-                Ok(tabs) => tabs,
-                Err(ExplorerError::WindowGone) => {
-                    tracing::warn!(
-                        handle = %window.handle,
-                        "skipping a window that closed during capture"
-                    );
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            if observed.is_empty() {
-                tracing::warn!(handle = %window.handle, "skipping a window without tabs");
-                continue;
-            }
-            let active = self
-                .explorer
-                .active_tab(window.handle)?
-                .unwrap_or(0)
-                .min(observed.len() - 1);
-            let tabs: Vec<TabSnapshot> = observed
-                .into_iter()
-                .map(|tab| TabSnapshot::new(tab.location, tab.title))
-                .collect();
-            let snapshot = WindowSnapshot::new(tabs, active)?.with_geometry(
-                Some(window.bounds),
-                window.placement,
-                window.monitor,
-            );
-            snapshots.push(snapshot);
-        }
-
-        Ok(SessionSnapshot::new(source, snapshots, captured_at)?)
+        capture_snapshot(self.explorer, source, captured_at)
     }
 
     /// Returns the last persisted session, if any.
@@ -110,13 +128,6 @@ impl<'a> SessionService<'a> {
     ) -> Result<RestoreReport, SessionError> {
         restore_windows(self.explorer, &snapshot.windows, policy, sink)
     }
-}
-
-fn unix_now() -> UnixSeconds {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as UnixSeconds)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

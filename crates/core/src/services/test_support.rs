@@ -4,10 +4,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::domain::{
-    Environment, Location, MonitorId, MonitorInfo, ObservedTab, PixelRect, Placement,
-    SessionSnapshot, TabSlot, WindowHandle, WindowInfo,
+    Environment, Location, MonitorId, MonitorInfo, ObservedTab, PixelRect, Placement, Preset,
+    PresetMeta, SessionSnapshot, TabSlot, WindowHandle, WindowInfo,
 };
-use crate::ports::{Explorer, ExplorerError, SessionStore, StoreError};
+use crate::ports::{Explorer, ExplorerError, PresetStore, SessionStore, StoreError};
+use uuid::Uuid;
 
 use super::restore::{RestoreReport, RestoreSink, RestoreWarning};
 
@@ -287,6 +288,45 @@ impl SessionStore for MemoryStore {
 
     fn clear(&self) -> Result<(), StoreError> {
         *self.saved.borrow_mut() = None;
+        Ok(())
+    }
+}
+
+/// In-memory `PresetStore` with the same ordering as the file-backed store.
+#[derive(Default)]
+pub(crate) struct MemoryPresetStore {
+    presets: RefCell<HashMap<Uuid, Preset>>,
+}
+
+impl MemoryPresetStore {
+    pub(crate) fn len(&self) -> usize {
+        self.presets.borrow().len()
+    }
+}
+
+impl PresetStore for MemoryPresetStore {
+    fn list(&self) -> Result<Vec<PresetMeta>, StoreError> {
+        let mut metas: Vec<PresetMeta> = self.presets.borrow().values().map(Preset::meta).collect();
+        metas.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(metas)
+    }
+
+    fn load(&self, id: Uuid) -> Result<Option<Preset>, StoreError> {
+        Ok(self.presets.borrow().get(&id).cloned())
+    }
+
+    fn save(&self, preset: &Preset) -> Result<(), StoreError> {
+        self.presets.borrow_mut().insert(preset.id, preset.clone());
+        Ok(())
+    }
+
+    fn delete(&self, id: Uuid) -> Result<(), StoreError> {
+        self.presets.borrow_mut().remove(&id);
         Ok(())
     }
 }
