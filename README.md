@@ -12,8 +12,8 @@
 |---|---|---|
 | 0 | Каркас workspace, линты, CI, `wxp doctor` | ✅ готово |
 | 1 | Сессии: снимок и восстановление всех окон/вкладок | ✅ готово |
-| 2 | Пресеты: именованные наборы, CRUD, восстановление | ⏳ следующая |
-| 3 | Трей, автозапуск, автоснимок | — |
+| 2 | Пресеты: именованные наборы, CRUD, алиасы, история сессий | ✅ готово |
+| 3 | Трей, автозапуск, автоснимок | ⏳ следующая |
 | 4 | Палитра вкладок по хоткею | — |
 | 5 | Алиасы и оверлей-полоса | — |
 
@@ -39,12 +39,28 @@ cargo run -p wxp-cli -- doctor --json
 wxp doctor [--json]                          # диагностика окружения и интеграции
 wxp session capture [--out <file>]           # снять все окна и вкладки в session.json
 wxp session show [<file>] [--json]           # показать сохранённую сессию
+wxp session history [--json]                 # последние 5 снимков (newest first)
 wxp session restore [<file>] [--dry-run] [--no-bounds] [--yes]
+
+wxp preset save <name>                       # сохранить текущие окна и вкладки как пресет
+wxp preset list [--json]
+wxp preset show <name|id> [--json]
+wxp preset restore <name|id> [--dry-run] [--no-bounds] [--yes]
+wxp preset rename <name|id> <new-name>
+wxp preset rm <name|id> [--yes]
+wxp preset alias <name|id> <tab-index> <alias|->   # алиас вкладки; `-` или `--clear` очищает
 ```
 
-`session restore` без `--yes` спрашивает подтверждение, `--dry-run` печатает
-план и ничего не открывает. Код возврата `3` означает частичное восстановление
-(подробности — в отчёте).
+`session restore` и `preset rm` без `--yes` спрашивают подтверждение,
+`--dry-run` печатает план и ничего не открывает. Код возврата `3` означает
+частичное восстановление (подробности — в отчёте), `2` — неоднозначную ссылку
+на пресет (`1111` совпал с несколькими id).
+
+Пресеты: `<name|id>` — имя (без учёта регистра), полный UUID или его hex-префикс
+(от 4 символов, дефисы игнорируются). `<tab-index>` в `preset alias` — сквозной
+0-based индекс по всем вкладкам пресета (окна по порядку, вкладки внутри окна по
+порядку); индексы видны в `preset show`. Пресеты лежат в
+`%APPDATA%\WinExplorerPlus\presets\<uuid>.json`, история сессий — в `sessions/`.
 
 Настройка пути данных: переменная `WXP_DATA_DIR` (по умолчанию
 `%APPDATA%\WinExplorerPlus`).

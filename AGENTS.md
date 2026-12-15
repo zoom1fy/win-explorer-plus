@@ -47,6 +47,5 @@ Key non-negotiables:
 
 ## Current phase
 
-Phase 0 (workspace, lints, CI, `wxp doctor`) and phase 1 (session capture/restore,
-`wxp session ...` CLI and the live integration test) are complete.
-Next: phase 2 — presets (see `docs/roadmap.md`).
+Phase 0, phase 1 (sessions) and phase 2 (presets, tab aliases, session history)
+are complete. Next: phase 3 — tray, autosave and startup (see `docs/roadmap.md`).

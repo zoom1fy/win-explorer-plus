@@ -262,27 +262,46 @@ pub struct SessionService<'a> {
 
 impl SessionService<'_> {
     pub fn capture(&self, source: SessionSource) -> Result<SessionSnapshot, SessionError>;
+    pub fn snapshot(&self, source: SessionSource, captured_at: UnixSeconds)
+        -> Result<SessionSnapshot, SessionError>;
     pub fn restore(&self, s: &SessionSnapshot, p: &RestorePolicy, sink: &dyn RestoreSink)
-        -> Result<RestoreReport, RestoreError>;
+        -> Result<RestoreReport, SessionError>;
 }
 
 pub struct PresetService<'a> {
-    explorer: &'a dyn Explorer,
     presets: &'a dyn PresetStore,
-    sessions: &'a dyn SessionStore,
 }
 
 impl PresetService<'_> {
-    pub fn save_current(&self, name: &str) -> Result<Preset, PresetError>;
+    pub fn new(presets: &dyn PresetStore) -> Self;
+
+    // только хранилище — Explorer не нужен:
     pub fn list(&self) -> Result<Vec<PresetMeta>, PresetError>;
-    pub fn restore(&self, id: Uuid, p: &RestorePolicy, sink: &dyn RestoreSink)
-        -> Result<RestoreReport, PresetError>;
-    pub fn delete(&self, id: Uuid) -> Result<(), PresetError>;
-    pub fn rename(&self, id: Uuid, name: &str) -> Result<Preset, PresetError>;
+    pub fn get(&self, id: Uuid) -> Result<Preset, PresetError>;
+    pub fn resolve(&self, query: &str) -> Result<Uuid, PresetError>;
+    pub fn rename(&self, query: &str, new_name: &str) -> Result<Preset, PresetError>;
+    pub fn delete(&self, query: &str) -> Result<PresetMeta, PresetError>;
+    pub fn set_alias(&self, query: &str, tab_index: usize, alias: Option<&str>)
+        -> Result<Preset, PresetError>;
+
+    // требуют Explorer:
+    pub fn save_current(&self, explorer: &dyn Explorer, name: &str) -> Result<Preset, PresetError>;
+    pub fn restore(&self, explorer: &dyn Explorer, query: &str,
+        p: &RestorePolicy, sink: &dyn RestoreSink) -> Result<RestoreReport, PresetError>;
 }
 ```
 
-Оба сервиса вызывают **одну** внутреннюю функцию `restore_windows(&[WindowSnapshot], policy, sink)` — логика восстановления не дублируется.
+Захват состояния живёт в одной `pub(crate)`-функции `capture_snapshot`: её используют и
+`SessionService` (с сохранением в `session.json`), и `PresetService::save_current`.
+
+Оба сервиса восстанавливают окна через **одну** функцию
+`restore_windows(explorer, &[WindowSnapshot], policy, sink)` — логика восстановления не дублируется.
+
+Разрешение ссылки на пресет (`resolve`): точное имя без учёта регистра → полный UUID →
+hex-префикс UUID (дефисы игнорируются, минимум 4 символа). Неоднозначный префикс —
+`PresetError::Ambiguous { matches }`, CLI печатает кандидатов и выходит с кодом 2.
+Дубли имён (без учёта регистра) запрещены в `save_current` и `rename`.
+`set_alias` принимает сквозной 0-based индекс вкладки по всему пресету.
 
 ### 5.1. Планировщик восстановления (чистый)
 
@@ -445,10 +464,9 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool
 %APPDATA%\WinExplorerPlus\
 ├─ settings.json
 ├─ session.json
-├─ sessions\              # история автоснимков (ring, N=5)
-│  └─ 2026-12-13T12-00-00-<id>.json
+├─ sessions\              # ring из 5 последних: <millis>-<seq>.json
 ├─ presets\
-│  └─ <uuid>.json
+│  └─ <uuid>.json         # один файл на пресет, имя = id
 ├─ logs\
 │  └─ wxp.log
 └─ corrupt\               # битые файлы, перемещаются сюда
@@ -464,15 +482,18 @@ write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  re
 
 * `std::fs::rename` на Windows — это `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, замена атомарна в пределах тома;
 * `.bak` — best effort: если копия не удалась, запись всё равно продолжается (с warning в лог);
-* при чтении: `<path>` → при отсутствии `<path>.bak` → при ошибке парсинга `corrupt/` + пустое состояние;
+* `session.json` читается с fallback на `.bak`; файлы пресетов читаются из основного файла, а битый/невалидный файл сначала уходит в `corrupt/` (и только потом возвращается ошибка / пропускается в `list`);
+* `clear()` у сессии и `delete()` у пресета удаляют и основной файл, и `.bak`, чтобы удалённое не «воскресло»;
 * схема: поле `"schema": 1`; файлы с большей схемой не читаем (ошибка `SchemaTooNew`), с меньшей — миграции по цепочке.
 
 ### 7.3. Согласованность
 
 * `presets/` — источник правды, без индекса (list = чтение директории);
-* имя файла = UUID, не зависит от отображаемого имени;
-* один писатель: named mutex `Global\WinExplorerPlus.Store` вокруг записи (CLI + приложение);
-* запрет дублей имён пресетов — на уровне сервиса, не хранилища.
+* имя файла = UUID, не зависит от отображаемого имени; при `list` читаются только `*.json` (`.bak` и посторонние файлы игнорируются);
+* пресет валидируется при записи и при чтении; невалидный или нечитаемый файл уходит в `corrupt/`, `list` продолжает работать с остальными;
+* запрет дублей имён пресетов — на уровне сервиса, не хранилища (сравнение без учёта регистра после trim);
+* история сессий: `save()` пишет копию в `sessions/<millis>-<seq>.json` и удаляет самые старые файлы, оставляя 5 (`SESSION_HISTORY_LIMIT`); `history()` возвращает записи от новых к старым и пропускает нечитаемые файлы;
+* один писатель: пока это CLI; named mutex `Global\WinExplorerPlus.Store` появится вместе с фоновым трей-приложением в фазе 3.
 
 ### 7.4. Скорость
 
