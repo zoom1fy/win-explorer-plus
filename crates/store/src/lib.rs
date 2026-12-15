@@ -18,7 +18,9 @@
 pub mod atomic;
 pub mod json;
 pub mod paths;
+pub mod session;
 
 pub use atomic::{quarantine, read_optional, read_with_backup, write_atomic};
 pub use json::{read_json, write_json};
 pub use paths::Paths;
+pub use session::FileSessionStore;
