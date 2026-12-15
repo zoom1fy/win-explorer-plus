@@ -60,6 +60,7 @@ use crate::app::App;
 use crate::messages::WM_APP_PALETTE_REFRESH;
 use crate::tab_index::{PaletteData, PaletteItem, filter_items};
 use crate::win;
+use wxp_core::{Location, WindowHandle};
 
 pub(crate) const PALETTE_CLASS: &str = "WxpPaletteWindow";
 pub(crate) const PALETTE_TITLE: &str = "WinExplorer+ Palette";
@@ -79,9 +80,11 @@ const CARET_BLINK_MS: u32 = 530;
 const USE_BACKDROP: bool = true;
 
 const HINT_TABS: &str =
-    "↑↓ move    Enter switch    Ctrl+Del close tab    Ctrl+S save preset    Esc close";
+    "↑↓ move    Enter switch    Ctrl+Del close tab    Ctrl+S save preset    F2 alias    Esc close";
 const HINT_COMMANDS: &str = "↑↓ move    Enter run    Esc close";
+const HINT_ALIAS: &str = "Enter save alias    Esc cancel    empty clears alias";
 const PLACEHOLDER_TABS: &str = "Search tabs or type > for commands";
+const PLACEHOLDER_ALIAS: &str = "New alias (empty clears)";
 const EMPTY_TABS: &str = "No Explorer tabs found";
 const EMPTY_COMMANDS: &str = "No matching commands";
 
@@ -167,6 +170,24 @@ impl Theme {
     }
 }
 
+/// State kept while the user edits an alias in place of the search query.
+struct AliasEdit {
+    window: WindowHandle,
+    tab_index: u32,
+    location: Location,
+    saved_query: String,
+    saved_selected: usize,
+    saved_scroll: usize,
+}
+
+/// Result of committing the inline alias editor.
+pub(crate) struct AliasEditRequest {
+    pub window: WindowHandle,
+    pub tab_index: u32,
+    pub location: Location,
+    pub raw_alias: String,
+}
+
 /// Command palette window, D2D resources and UI state.
 pub(crate) struct Palette {
     hwnd: HWND,
@@ -178,6 +199,7 @@ pub(crate) struct Palette {
     data: PaletteData,
     items: Vec<PaletteItem>,
     query: String,
+    edit: Option<AliasEdit>,
     open: bool,
     active: bool,
     selected: usize,
@@ -259,6 +281,7 @@ impl Palette {
             data: PaletteData::default(),
             items: Vec::new(),
             query: String::new(),
+            edit: None,
             open: false,
             active: false,
             selected: 0,
@@ -303,9 +326,69 @@ impl Palette {
         self.metrics.rows_visible
     }
 
+    pub fn is_editing_alias(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    /// Enters inline alias editing for the selected tab. Returns `false` when
+    /// the selected row is not a tab.
+    pub fn begin_alias_edit(&mut self) -> bool {
+        if !self.open || self.edit.is_some() {
+            return false;
+        }
+        let Some(PaletteItem::Tab(tab)) = self.selected_item().cloned() else {
+            return false;
+        };
+        self.edit = Some(AliasEdit {
+            window: tab.window,
+            tab_index: tab.tab_index,
+            location: tab.location,
+            saved_query: std::mem::take(&mut self.query),
+            saved_selected: self.selected,
+            saved_scroll: self.scroll,
+        });
+        self.query = tab.alias.unwrap_or_default();
+        self.caret_visible = true;
+        self.invalidate();
+        true
+    }
+
+    /// Leaves alias editing without changing the query or selection.
+    pub fn cancel_alias_edit(&mut self) {
+        if let Some(edit) = self.edit.take() {
+            self.query = edit.saved_query;
+            self.selected = edit.saved_selected.min(self.items.len().saturating_sub(1));
+            self.scroll = edit.saved_scroll;
+            self.clamp_scroll();
+            self.caret_visible = true;
+            self.invalidate();
+        }
+    }
+
+    /// Finishes alias editing and returns the requested tab and raw alias
+    /// text (trimmed; empty means "clear"). The previous query and selection
+    /// are restored; the caller validates and applies the alias.
+    pub fn commit_alias_edit(&mut self) -> Option<AliasEditRequest> {
+        let edit = self.edit.take()?;
+        let raw_alias = self.query.trim().to_owned();
+        self.query = edit.saved_query;
+        self.selected = edit.saved_selected.min(self.items.len().saturating_sub(1));
+        self.scroll = edit.saved_scroll;
+        self.clamp_scroll();
+        self.caret_visible = true;
+        self.invalidate();
+        Some(AliasEditRequest {
+            window: edit.window,
+            tab_index: edit.tab_index,
+            location: edit.location,
+            raw_alias,
+        })
+    }
+
     /// Shows the palette with `data` and an empty query.
     pub fn open(&mut self, data: PaletteData) {
         self.data = data;
+        self.edit = None;
         self.query.clear();
         self.selected = 0;
         self.scroll = 0;
@@ -364,6 +447,7 @@ impl Palette {
         }
         self.open = false;
         self.active = false;
+        self.edit = None;
         // SAFETY: hides our topmost window and stops the caret timer.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -386,6 +470,9 @@ impl Palette {
     /// Replaces data from a background refresh, keeping the query and selection.
     pub fn set_data(&mut self, data: PaletteData) {
         self.data = data;
+        if self.edit.is_some() {
+            return;
+        }
         let selected = self.selected;
         self.items = filter_items(&self.data, &self.query);
         self.selected = selected.min(self.items.len().saturating_sub(1));
@@ -429,7 +516,11 @@ impl Palette {
             return false;
         }
         self.query.push(ch);
-        self.refilter();
+        if self.edit.is_some() {
+            self.invalidate();
+        } else {
+            self.refilter();
+        }
         true
     }
 
@@ -437,7 +528,11 @@ impl Palette {
         if !self.open || self.query.pop().is_none() {
             return false;
         }
-        self.refilter();
+        if self.edit.is_some() {
+            self.invalidate();
+        } else {
+            self.refilter();
+        }
         true
     }
 
@@ -658,11 +753,17 @@ impl Palette {
             right: width - pad,
             bottom: search_h,
         };
-        let command_mode = self.query.starts_with('>');
+        let editing = self.edit.is_some();
+        let command_mode = !editing && self.query.starts_with('>');
         if self.query.is_empty() {
+            let placeholder = if editing {
+                PLACEHOLDER_ALIAS
+            } else {
+                PLACEHOLDER_TABS
+            };
             draw_text(
                 target,
-                PLACEHOLDER_TABS,
+                placeholder,
                 &formats.query,
                 &query_rect,
                 &placeholder_brush,
@@ -776,10 +877,21 @@ impl Palette {
                             right,
                             bottom: top + row_h - 3.0 * scale,
                         };
-                        draw_text(target, &tab.title, &formats.title, &title_rect, &text_brush);
                         draw_text(
                             target,
-                            &tab.location,
+                            tab.display_title(),
+                            &formats.title,
+                            &title_rect,
+                            &text_brush,
+                        );
+                        let secondary = if tab.alias.is_some() {
+                            format!("{}  ·  {}", tab.title, tab.location.as_navigate_arg())
+                        } else {
+                            tab.location.as_navigate_arg().into_owned()
+                        };
+                        draw_text(
+                            target,
+                            &secondary,
                             &formats.path,
                             &path_rect,
                             &secondary_brush,
@@ -831,7 +943,9 @@ impl Palette {
                 &separator_brush,
             );
         }
-        let hint = if command_mode {
+        let hint = if editing {
+            HINT_ALIAS
+        } else if command_mode {
             HINT_COMMANDS
         } else {
             HINT_TABS
@@ -1141,7 +1255,7 @@ fn cursor_monitor_work_area() -> (RECT, u32) {
     (work, dpi_x.max(96))
 }
 
-fn system_uses_dark_theme() -> bool {
+pub(crate) fn system_uses_dark_theme() -> bool {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
 

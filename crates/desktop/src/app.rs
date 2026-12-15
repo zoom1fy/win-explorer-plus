@@ -7,8 +7,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARA
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_SPACE, VK_UP,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
@@ -20,13 +20,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 use wxp_core::{
-    Explorer, PresetError, PresetService, PresetStore, RestorePolicy, RestoreSink, RestoreWarning,
-    SessionService, SessionSnapshot, SessionSource, SessionStore, TabSlot, WindowSnapshot,
-    restore_windows,
+    AliasSnapshot, Explorer, PresetError, PresetService, PresetStore, RestorePolicy, RestoreSink,
+    RestoreWarning, SessionService, SessionSnapshot, SessionSource, SessionStore, TabSlot,
+    WindowSnapshot, restore_windows, validate_alias,
 };
 use wxp_explorer::ExplorerClient;
-use wxp_store::{FilePresetStore, FileSessionStore, Paths, Settings};
+use wxp_store::{FileAliasStore, FilePresetStore, FileSessionStore, Paths, Settings};
 
+use crate::alias_tooltip::AliasTooltipHandle;
 use crate::autostart;
 use crate::messages::{
     WM_APP_NOTIFY, WM_APP_PALETTE_REFRESH, WM_APP_PROMPT_RESTORE, WM_APP_STATUS, WM_APP_TRAY,
@@ -36,7 +37,8 @@ use crate::palette::Palette;
 use crate::settings_window::SettingsWindow;
 use crate::status::set_status;
 use crate::tab_index::{
-    CommandEntry, PaletteCommand, PaletteData, PaletteItem, TabIndex, refresh_index, remove_tab,
+    CommandEntry, PaletteCommand, PaletteData, PaletteItem, TabCache, TabIndex, refresh_index,
+    remove_tab, set_tab_alias,
 };
 use crate::tray::Tray;
 use crate::win;
@@ -168,6 +170,7 @@ pub struct App {
     tray: Tray,
     settings_window: Option<SettingsWindow>,
     monitor: Option<MonitorHandle>,
+    alias_tooltip: Option<AliasTooltipHandle>,
     palette: Option<Palette>,
     tab_index: TabIndex,
     palette_open: Arc<AtomicBool>,
@@ -201,8 +204,9 @@ impl App {
             tray,
             settings_window: None,
             monitor: None,
+            alias_tooltip: None,
             palette: None,
-            tab_index: Arc::new(Mutex::new(Vec::new())),
+            tab_index: Arc::new(Mutex::new(TabCache::default())),
             palette_open: Arc::new(AtomicBool::new(false)),
             hotkey_registered: false,
         })
@@ -241,6 +245,19 @@ impl App {
             }
         }
 
+        let pending_aliases = match FileAliasStore::new(self.paths.clone()).load() {
+            Ok(Some(snapshot)) => snapshot.aliases,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "cannot load aliases.json");
+                Vec::new()
+            }
+        };
+        self.tab_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_pending_aliases(pending_aliases);
+
         let last_session = FileSessionStore::new(self.paths.clone())
             .load()
             .map_err(|error| tracing::warn!(%error, "cannot load session.json"))
@@ -265,6 +282,11 @@ impl App {
             palette_open: Arc::clone(&self.palette_open),
             palette_hwnd,
         }));
+        self.alias_tooltip = Some(AliasTooltipHandle::start(
+            Arc::clone(&self.client),
+            Arc::clone(&self.tab_index),
+            Arc::clone(&self.palette_open),
+        ));
     }
 
     pub fn settings_hwnd(&self) -> Option<HWND> {
@@ -282,11 +304,14 @@ impl App {
             self.hotkey_registered = false;
         }
         self.hide_palette();
-        if let Some(palette) = self.palette.take() {
-            palette.destroy();
+        if let Some(tooltip) = self.alias_tooltip.take() {
+            tooltip.stop();
         }
         if let Some(monitor) = self.monitor.take() {
             monitor.stop();
+        }
+        if let Some(palette) = self.palette.take() {
+            palette.destroy();
         }
         self.tray.remove();
     }
@@ -617,7 +642,8 @@ impl App {
             .tab_index
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+            .entries()
+            .to_vec();
 
         let mut commands = Vec::new();
         let has_session = FileSessionStore::new(self.paths.clone())
@@ -682,10 +708,39 @@ impl App {
     }
 
     pub(crate) fn hide_palette(&mut self) {
+        let was_open = self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.is_open());
         if let Some(palette) = self.palette.as_mut() {
             palette.hide();
         }
         self.palette_open.store(false, Ordering::SeqCst);
+        if was_open {
+            self.persist_aliases();
+        }
+    }
+
+    /// Writes the current live aliases to `aliases.json` (skipped on failure).
+    fn persist_aliases(&self) {
+        let records = self
+            .tab_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .alias_records();
+        let snapshot = match AliasSnapshot::new(records) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(%error, "live aliases are invalid; not saved");
+                return;
+            }
+        };
+        if snapshot.aliases.is_empty() && !self.paths.aliases_file().exists() {
+            return;
+        }
+        if let Err(error) = FileAliasStore::new(self.paths.clone()).save(&snapshot) {
+            tracing::warn!(%error, "failed to save live aliases");
+        }
     }
 
     pub(crate) fn toggle_palette(&mut self) {
@@ -774,6 +829,13 @@ impl App {
     }
 
     pub(crate) fn palette_click(&mut self, x: i32, y: i32) {
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.is_editing_alias())
+        {
+            return;
+        }
         let Some(row) = self
             .palette
             .as_ref()
@@ -789,11 +851,35 @@ impl App {
 
     pub(crate) fn palette_wheel(&mut self, delta: i32) {
         if let Some(palette) = self.palette.as_mut() {
+            if palette.is_editing_alias() {
+                return;
+            }
             palette.move_selection(if delta > 0 { -3 } else { 3 });
         }
     }
 
     pub(crate) fn palette_key(&mut self, vk: u32) {
+        // Inline alias editing intercepts keys so Ctrl+Del etc. cannot act on
+        // the list while the search field holds an alias.
+        let editing = self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.is_editing_alias());
+        if editing {
+            if vk == u32::from(VK_ESCAPE.0) {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.cancel_alias_edit();
+                }
+            } else if vk == u32::from(VK_RETURN.0) {
+                self.palette_commit_alias_edit();
+            } else if vk == u32::from(VK_BACK.0) {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.backspace();
+                }
+            }
+            return;
+        }
+
         // SAFETY: GetKeyState reads the calling thread's keyboard state; high bit = pressed.
         let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
 
@@ -803,6 +889,7 @@ impl App {
             Activate,
             CloseSelected,
             SavePreset,
+            Rename,
             Move(isize),
             First,
             Last,
@@ -826,6 +913,7 @@ impl App {
                 v if v == u32::from(VK_HOME.0) => KeyAction::First,
                 v if v == u32::from(VK_END.0) => KeyAction::Last,
                 v if v == u32::from(VK_BACK.0) => KeyAction::Backspace,
+                v if v == u32::from(VK_F2.0) => KeyAction::Rename,
                 v if v == u32::from(VK_DELETE.0) && ctrl => KeyAction::CloseSelected,
                 v if v == u32::from(b'S') && ctrl => KeyAction::SavePreset,
                 _ => KeyAction::None,
@@ -838,6 +926,11 @@ impl App {
             KeyAction::Activate => self.palette_activate_selected(),
             KeyAction::CloseSelected => self.palette_close_selected(),
             KeyAction::SavePreset => self.palette_save_preset(),
+            KeyAction::Rename => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.begin_alias_edit();
+                }
+            }
             KeyAction::Move(delta) => {
                 if let Some(palette) = self.palette.as_mut() {
                     palette.move_selection(delta);
@@ -859,6 +952,46 @@ impl App {
                 }
             }
         }
+    }
+
+    pub(crate) fn palette_commit_alias_edit(&mut self) {
+        let Some(request) = self
+            .palette
+            .as_mut()
+            .and_then(|palette| palette.commit_alias_edit())
+        else {
+            return;
+        };
+        let alias = if request.raw_alias.is_empty() {
+            None
+        } else {
+            match validate_alias(&request.raw_alias) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    self.tray.notify(
+                        APP_TITLE,
+                        &format!("Could not rename the tab: {error}"),
+                        true,
+                    );
+                    self.refresh_palette_data();
+                    return;
+                }
+            }
+        };
+        let updated = set_tab_alias(
+            &self.tab_index,
+            request.window,
+            request.tab_index,
+            &request.location,
+            alias,
+        );
+        if updated {
+            self.persist_aliases();
+        } else {
+            self.tray
+                .notify(APP_TITLE, "The tab is no longer open.", true);
+        }
+        self.refresh_palette_data();
     }
 
     pub(crate) fn palette_activate_selected(&mut self) {
@@ -944,6 +1077,7 @@ impl App {
         match self.client.close(slot) {
             Ok(()) => {
                 remove_tab(&self.tab_index, entry.window, entry.tab_index);
+                self.persist_aliases();
                 let data = self.palette_data();
                 if let Some(palette) = self.palette.as_mut() {
                     palette.set_data(data);

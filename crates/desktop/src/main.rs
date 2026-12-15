@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 use wxp_store::Paths;
 
+mod alias_tooltip;
 mod app;
 mod autostart;
 mod messages;
