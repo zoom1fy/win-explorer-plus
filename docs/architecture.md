@@ -1,0 +1,581 @@
+# Архитектура WinExplorer+ (wxp)
+
+Статус: draft v1, 2026-12-13
+Область: вариант A — компаньон поверх `explorer.exe`, без инжекта и без патчинга системы.
+
+---
+
+## 1. Принципы
+
+1. **Ядро не знает про Windows.** Домен, сценарии и правила живут в `wxp-core` и тестируются без ОС.
+2. **Одна причина для изменения на модуль.** COM, UIA, Win32, файлы, UI — разные адаптеры, а не «utils».
+3. **Порты — только на реальных границах.** Три порта: `Explorer`, `PresetStore`, `SessionStore`. Никаких абстракций «на будущее».
+4. **Планирование отдельно от исполнения.** Восстановление = чистая функция `plan()` + исполнитель. Планировщик тестируется таблицами, без Explorer.
+5. **Никаких гонок за состояние.** Один владелец UIA (MTA-поток), один писатель файлов (мьютекс), один экземпляр приложения.
+6. **Отказ одной вкладки не роняет восстановление.** Ошибки собираются в отчёт, а не всплывают наверх.
+7. **Никаких `unwrap`/`expect` в библиотеках, никаких глобальных `static mut`.** `unsafe` — только в `wxp-explorer` с `// SAFETY:`.
+8. **UI — сменный адаптер.** Ядро отдаёт события; Slint/D2D можно поменять, не трогая движок.
+
+---
+
+## 2. Границы и зависимости
+
+```
+                 ┌────────────────────────────┐
+                 │          wxp-cli           │  композиционный корень (M1–M3)
+                 │  (позже wxp-desktop, ui)   │
+                 └────────────┬───────────────┘
+                              │  собирает всё
+        ┌─────────────────────┼─────────────────────┐
+        ▼                     ▼                     ▼
+┌───────────────┐     ┌───────────────┐     ┌───────────────┐
+│  wxp-store    │     │ wxp-explorer  │     │   (future)    │
+│ JSON, атом.   │     │ COM + UIA +   │     │  wxp-ui       │
+│ запись, схемы │     │ Win32         │     │  Slint / D2D  │
+└───────┬───────┘     └───────┬───────┘     └───────┬───────┘
+        │                     │                     │
+        └──────────┬──────────┴─────────────────────┘
+                   ▼
+          ┌─────────────────┐
+          │    wxp-core     │  домен + порты + сценарии
+          │  (pure, no OS)  │  serde, thiserror, uuid
+          └─────────────────┘
+```
+
+Правила зависимостей:
+
+* `core` не зависит ни от чего, кроме `serde`, `thiserror`, `uuid`.
+* `store` и `explorer` зависят только от `core`.
+* `cli`/`desktop` зависят от всех и являются **единственным** местом, где создаются конкретные реализации.
+* `windows` (крейт) не протекает в `core`: на границе — newtype'ы `WindowHandle`, `TabSlot`.
+
+Cargo workspace:
+
+```
+win-explorer-plus/
+├─ Cargo.toml                # [workspace] members, workspace.dependencies
+├─ rust-toolchain.toml
+├─ rustfmt.toml
+├─ clippy.toml
+├─ .github/workflows/ci.yml
+├─ docs/
+│  ├─ research.md
+│  ├─ architecture.md        # этот файл
+│  └─ roadmap.md
+├─ crates/
+│  ├─ core/                  # wxp-core
+│  ├─ store/                 # wxp-store
+│  ├─ explorer/              # wxp-explorer
+│  └─ cli/                   # wxp-cli  (бинарь `wxp`)
+└─ xtask/                    # позже: сборка манифеста, релиз (опционально)
+```
+
+---
+
+## 3. Домен (`wxp-core::domain`)
+
+### 3.1. Идентификаторы и примитивы
+
+```rust
+pub struct WindowHandle(pub NonZeroIsize);   // HWND как число, без windows-типов
+pub struct TabSlot { pub window: WindowHandle, pub index: u32 }
+pub struct PixelRect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+pub struct MonitorId(String);               // "\\.\DISPLAY1"
+pub type UnixSeconds = i64;
+
+pub enum Placement { Normal, Maximized, Minimized }
+pub enum SessionSource { Auto, Manual }
+```
+
+`WindowHandle` — просто значение. Валидность проверяется в адаптере (`IsWindow`), а не в домене.
+
+### 3.2. Локация вкладки
+
+Ключевая сущность: то, что можно сохранить и потом передать в `Navigate2`.
+
+```rust
+pub enum Location {
+    /// Файловая система: "C:\Users\Ivan", "\\server\share"
+    Path(PathBuf),
+    /// Пространство имён оболочки: "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+    ShellItem(String),
+    /// Прямая строка, которую оболочка понимает ("shell:Downloads")
+    Raw(String),
+}
+
+impl Location {
+    pub fn parse(raw: &str) -> Result<Self, LocationError>;
+    pub fn as_navigate_arg(&self) -> Cow<'_, str>;
+    pub fn kind(&self) -> LocationKind;      // для иконок/отображения
+    pub fn same_target(&self, other: &Self) -> bool;  // регистронезависимо, без хвостового '\'
+}
+```
+
+Почему enum с `Raw`: новые/неизвестные формы не должны теряться при сохранении. `Raw` — страховка, а не свалка.
+
+Валидация при `parse`:
+
+* пусто → ошибка;
+* `::{GUID}` — проверить форму GUID;
+* `shell:` — разрешён;
+* абсолютный путь / UNC — разрешён;
+* `http(s)://`, `file://` — **запрещены** (не хотим открывать браузер по данным из файла пресета);
+* относительные пути — запрещены.
+
+### 3.3. Снимок и пресет
+
+```rust
+pub struct TabSnapshot {
+    pub location: Location,
+    pub title: String,          // наблюдаемое имя, только для UI/диагностики
+    pub alias: Option<String>,  // наше имя (переименование)
+}
+
+pub struct WindowSnapshot {
+    pub bounds: Option<PixelRect>,      // нормальное положение (не maximized)
+    pub placement: Placement,           // Normal | Maximized | Minimized
+    pub monitor: Option<MonitorId>,
+    pub active_tab: usize,
+    pub tabs: Vec<TabSnapshot>,
+}
+
+pub struct SessionSnapshot {
+    pub schema: u32,
+    pub captured_at: UnixSeconds,
+    pub windows: Vec<WindowSnapshot>,
+    pub source: SessionSource,          // Auto | Manual
+}
+
+pub struct Preset {
+    pub schema: u32,
+    pub id: Uuid,
+    pub name: String,
+    pub created_at: UnixSeconds,
+    pub updated_at: UnixSeconds,
+    pub windows: Vec<WindowSnapshot>,
+}
+```
+
+Инварианты (проверяются конструктором, не только serde):
+
+* `tabs` непустой, если окно попало в снимок;
+* `active_tab < tabs.len()`;
+* `name` непустое, ≤ 120 символов, без управляющих символов;
+* `bounds` — положительные `w/h`, координаты в пределах `i32`.
+
+Наблюдаемые (не сохраняемые) типы, которые отдаёт адаптер:
+
+```rust
+pub struct WindowInfo {
+    pub handle: WindowHandle,
+    pub bounds: PixelRect,
+    pub placement: Placement,
+    pub monitor: Option<MonitorId>,
+    pub title: String,              // только для диагностики
+}
+
+pub struct ObservedTab {
+    pub slot: TabSlot,
+    pub location: Location,
+    pub title: String,              // локализованное имя, не идентификатор
+}
+
+pub struct PresetMeta {
+    pub id: Uuid,
+    pub name: String,
+    pub windows: usize,
+    pub tabs: usize,
+    pub updated_at: UnixSeconds,
+}
+```
+
+### 3.4. Геометрия и окружение
+
+```rust
+pub struct MonitorInfo { pub id: MonitorId, pub work_area: PixelRect, pub dpi: u32, pub primary: bool }
+pub struct Environment { pub monitors: Vec<MonitorInfo> }
+```
+
+`Environment` передаётся в планировщик **снаружи** — поэтому планировщик чистый и тестируемый.
+
+### 3.5. Слияние и алиасы (задел на живое переименование)
+
+Вкладки не имеют стабильных id. При изменении состава нужно сохранять алиасы:
+
+```rust
+pub fn reconcile(old: &[TabSnapshot], new: &[TabSnapshot]) -> Vec<Option<usize>>;
+// для каждого new[i] возвращает индекс в old (или None), по LCS локаций
+```
+
+Функция чистая, покрывается тестами. В M1 не используется (алиасы только в пресетах), но модель уже готова.
+
+---
+
+## 4. Порты (`wxp-core::ports`)
+
+```rust
+pub trait Explorer {
+    fn windows(&self) -> Result<Vec<WindowInfo>, ExplorerError>;
+    fn tabs(&self, w: WindowHandle) -> Result<Vec<ObservedTab>, ExplorerError>;
+    fn active_tab(&self, w: WindowHandle) -> Result<Option<usize>, ExplorerError>;
+
+    fn open_window(&self) -> Result<WindowHandle, ExplorerError>;
+    fn open_tab(&self, w: WindowHandle) -> Result<TabSlot, ExplorerError>;
+    fn navigate(&self, slot: TabSlot, to: &Location) -> Result<(), ExplorerError>;
+    fn activate(&self, slot: TabSlot) -> Result<(), ExplorerError>;
+    fn close(&self, slot: TabSlot) -> Result<(), ExplorerError>;
+    fn set_bounds(&self, w: WindowHandle, r: PixelRect, p: Placement) -> Result<(), ExplorerError>;
+
+    fn environment(&self) -> Result<Environment, ExplorerError>;
+}
+```
+
+```rust
+pub trait PresetStore {
+    fn list(&self) -> Result<Vec<PresetMeta>, StoreError>;
+    fn load(&self, id: Uuid) -> Result<Option<Preset>, StoreError>;
+    fn save(&self, preset: &Preset) -> Result<(), StoreError>;
+    fn delete(&self, id: Uuid) -> Result<(), StoreError>;
+}
+
+pub trait SessionStore {
+    fn load(&self) -> Result<Option<SessionSnapshot>, StoreError>;
+    fn save(&self, session: &SessionSnapshot) -> Result<(), StoreError>;
+    fn clear(&self) -> Result<(), StoreError>;
+}
+```
+
+Осознанно **нет** портов `Clock`, `IdGenerator`, `Logger`, `Config`. Время — `SystemTime::now()`, id — `Uuid::new_v4()`, логи — `tracing`, конфиг — структура в `core`. Это не мешает тестам, потому что планировщик времени не требует.
+
+---
+
+## 5. Сценарии (`wxp-core::services`)
+
+```rust
+pub struct SessionService<'a> {
+    explorer: &'a dyn Explorer,
+    store: &'a dyn SessionStore,
+}
+
+impl SessionService<'_> {
+    pub fn capture(&self, source: SessionSource) -> Result<SessionSnapshot, SessionError>;
+    pub fn restore(&self, s: &SessionSnapshot, p: &RestorePolicy, sink: &dyn RestoreSink)
+        -> Result<RestoreReport, RestoreError>;
+}
+
+pub struct PresetService<'a> {
+    explorer: &'a dyn Explorer,
+    presets: &'a dyn PresetStore,
+    sessions: &'a dyn SessionStore,
+}
+
+impl PresetService<'_> {
+    pub fn save_current(&self, name: &str) -> Result<Preset, PresetError>;
+    pub fn list(&self) -> Result<Vec<PresetMeta>, PresetError>;
+    pub fn restore(&self, id: Uuid, p: &RestorePolicy, sink: &dyn RestoreSink)
+        -> Result<RestoreReport, PresetError>;
+    pub fn delete(&self, id: Uuid) -> Result<(), PresetError>;
+    pub fn rename(&self, id: Uuid, name: &str) -> Result<Preset, PresetError>;
+}
+```
+
+Оба сервиса вызывают **одну** внутреннюю функцию `restore_windows(&[WindowSnapshot], policy, sink)` — логика восстановления не дублируется.
+
+### 5.1. Планировщик восстановления (чистый)
+
+```rust
+pub fn plan(snapshot: &[WindowSnapshot], env: &Environment, policy: &RestorePolicy) -> RestorePlan;
+
+pub struct RestorePlan { pub windows: Vec<PlannedWindow>, pub warnings: Vec<Warning> }
+pub struct PlannedWindow {
+    pub bounds: PixelRect,
+    pub placement: Placement,
+    pub tabs: Vec<Location>,
+    pub active_tab: usize,
+    pub monitor: Option<MonitorId>,
+}
+```
+
+Что делает `plan` (и что покрыто тестами):
+
+* окна с 0 вкладок и пустыми локациями отбрасываются с `Warning`;
+* координаты клампятся в рабочую область (монитор пропал → primary);
+* `active_tab` клампится к диапазону;
+* `placement = Minimized` превращается в `Normal` при восстановлении (иначе окно не видно);
+* дубликаты локаций сохраняются (это нормально: две вкладки на одну папку);
+* пустой план → ошибка `NothingToRestore`.
+
+### 5.2. Исполнение и отчёт
+
+```rust
+pub struct RestorePolicy {
+    pub restore_bounds: bool,      // default true
+    pub activate_last: bool,       // default true
+    pub parallel_windows: usize,   // default 1 (безопасно)
+    pub window_timeout: Duration,  // default 5s
+    pub tab_timeout: Duration,     // default 4s
+}
+
+pub trait RestoreSink {
+    fn window_started(&self, i: usize, total: usize) {}
+    fn tab_opened(&self, w: usize, t: usize, total: usize) {}
+    fn warning(&self, w: &Warning) {}
+    fn finished(&self, report: &RestoreReport) {}
+}
+
+pub struct RestoreReport {
+    pub windows_ok: usize,
+    pub windows_failed: usize,
+    pub tabs_ok: usize,
+    pub tabs_failed: usize,
+    pub failures: Vec<RestoreFailure>,  // с контекстом: окно, вкладка, локация, причина
+    pub elapsed: Duration,
+}
+```
+
+Правила исполнителя:
+
+* каждый шаг идемпотентен с точки зрения «не сломать систему»: не закрываем чужие окна, не трогаем вкладки вне плана;
+* таймаут на окно и на вкладку; после таймаута — `RestoreFailure`, идём дальше;
+* если окно умерло между шагами (`IsWindow == false`) — фиксируем и пропускаем;
+* навигация по вкладке, которая не загрузилась, оставляет вкладку как есть (Home) и попадает в отчёт;
+* отмена: `Arc<AtomicBool>` проверяется между шагами (без async).
+
+---
+
+## 6. Адаптер Explorer (`wxp-explorer`)
+
+### 6.1. Состав
+
+```
+wxp-explorer/
+├─ src/lib.rs           // публичный фасад: ExplorerClient, ExplorerConfig
+├─ src/client.rs        // обёртка над worker-потоком (sync API)
+├─ src/worker.rs        // MTA-поток: CoInitializeEx + UIAutomation + кеш
+├─ src/com/shell.rs     // IShellWindows, IWebBrowser2, IShellFolderViewDual
+├─ src/uia/mod.rs       // поиск TabView, TabItem, AddButton/CloseButton
+├─ src/uia/cache.rs     // HashMap<HWND, TabViewCache> + инвалидация
+├─ src/win32/windows.rs // EnumWindows, IsWindow, GetWindowRect, placement, monitor
+├─ src/win32/dpi.rs     // мониторы, рабочие области, DPI
+├─ src/location.rs      // canonical path → Location (обратная сторона)
+└─ src/errors.rs        // ExplorerError + маппинг HRESULT
+```
+
+### 6.2. Почему worker-поток
+
+UIA нельзя вызывать с UI-потока: один медленный запрос подвешивает интерфейс. Поэтому:
+
+* `ExplorerClient` — тонкий `Send + Sync` фасад, методы блокирующие;
+* внутри — `std::sync::mpsc` канал команд и `recv_timeout`;
+* worker инициализирует COM как **MTA**, создаёт `IUIAutomation` один раз;
+* `IUIAutomation2::SetConnectionTimeout/SetTransactionTimeout` = 2 c, чтобы не зависнуть навсегда;
+* команды крупные (`ListTabs`, `CreateTab+Navigate`), чтобы не гонять round-trip на каждое свойство;
+* при `Shutdown` — join; при падении worker'а клиент возвращает `WorkerDead`, приложение показывает ошибку и перезапускает клиента.
+
+**Кеш `TabView`:**
+
+* ключ — `HWND`; значение — UIA-элемент `TabView` + время последней валидации;
+* первый поиск — BFS по `TreeScope::Children` (~170 мс), дальше 1–17 мс;
+* инвалидация — по `StructureChanged` (если подключим события) или по провалу запроса (элемент исчез);
+* **никогда** не делать `FindAll(Descendants)` от окна: это ~2 с.
+
+### 6.3. Источники данных
+
+| Данные | Источник | Почему |
+|---|---|---|
+| Список окон | `EnumWindows` + `CabinetWClass` + PID `explorer.exe` + наличие в `IShellWindows` | отсекаем чужие окна и клоны |
+| Список вкладок, порядок | `IShellWindows` (элементы с одним `HWND`) | 2–20 мс, канонические пути |
+| Путь вкладки | `Document.Folder.Self.Path` | работает и для `::{CLSID}` |
+| Активная вкладка | UIA `SelectionItemPattern.IsSelected` | других способов нет |
+| Прямоугольники вкладок | UIA `BoundingRectangle` | для оверлея и порядка |
+| Создать вкладку | UIA `AddButton.Invoke()` | публичный путь |
+| Перейти | `IWebBrowser2::Navigate2` | не зависит от фокуса и раскладки |
+| Закрыть | UIA `CloseButton` этой вкладки | закрывает именно её |
+| Позиция окна | `GetWindowRect` + `GetWindowPlacement` | maximized/minimized |
+
+Важно: **активная вкладка** требует UIA. Если UIA недоступен (например, Explorer elevated), capture всё равно работает, `active_tab = 0` + warning.
+
+### 6.4. Ожидание появления окна/вкладки
+
+Никаких фиксированных `sleep`. Только:
+
+```rust
+fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool;
+```
+
+* окно: раз в 20 мс сравниваем множество `HWND` до/после `open_window`;
+* вкладка: раз в 15–20 мс сравниваем число shell-browser'ов у `HWND`;
+* NB: между `Invoke(AddButton)` и появлением записи ~400 мс — это норма, не баг.
+
+### 6.5. Ограничения (фиксируем в коде как `Unsupported`)
+
+* перетаскивание вкладок (reorder) — нет API;
+* переименование в родной полосе — нет API;
+* работа с окнами Explorer, запущенными от администратора, — UIA может быть недоступен;
+* `TabView` внутри — WinUI 3; при смене разметки возможен fallback на клавиатуру (`SendInput`: Ctrl+T / Ctrl+W / Ctrl+Tab). Fallback реализуем только когда понадобится, но интерфейс порта это допускает.
+
+---
+
+## 7. Хранилище (`wxp-store`)
+
+### 7.1. Раскладка
+
+```
+%APPDATA%\WinExplorerPlus\
+├─ settings.json
+├─ session.json
+├─ sessions\              # история автоснимков (ring, N=5)
+│  └─ 2026-12-13T12-00-00-<id>.json
+├─ presets\
+│  └─ <uuid>.json
+├─ logs\
+│  └─ wxp.log
+└─ corrupt\               # битые файлы, перемещаются сюда
+```
+
+`settings.json` создаётся с дефолтами при первом запуске. `session.json` — последний автоснимок (для восстановления после ребута).
+
+### 7.2. Атомарная запись
+
+```
+write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  rename(<path>.tmp, <path>)
+```
+
+* `std::fs::rename` на Windows — это `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, замена атомарна в пределах тома;
+* `.bak` — best effort: если копия не удалась, запись всё равно продолжается (с warning в лог);
+* при чтении: `<path>` → при отсутствии `<path>.bak` → при ошибке парсинга `corrupt/` + пустое состояние;
+* схема: поле `"schema": 1`; файлы с большей схемой не читаем (ошибка `SchemaTooNew`), с меньшей — миграции по цепочке.
+
+### 7.3. Согласованность
+
+* `presets/` — источник правды, без индекса (list = чтение директории);
+* имя файла = UUID, не зависит от отображаемого имени;
+* один писатель: named mutex `Global\WinExplorerPlus.Store` вокруг записи (CLI + приложение);
+* запрет дублей имён пресетов — на уровне сервиса, не хранилища.
+
+### 7.4. Скорость
+
+* пресеты читаются лениво (список — только метаданные из файлов; файлов единицы, это < 5 мс);
+* автоснимок — не чаще дебаунса (500 мс), запись < 2 мс;
+* ничего не держим в памяти «на всякий случай».
+
+---
+
+## 8. Платформа (появится в M3)
+
+```
+wxp-platform/ (или модуль в desktop)
+├─ single_instance.rs   // CreateMutexW + активация окна
+├─ hotkey.rs            // RegisterHotKey + WM_HOTKEY
+├─ tray.rs              // Shell_NotifyIconW, меню, иконка
+├─ autostart.rs         // HKCU\...\Run, флаг --background
+├─ win_event.rs         // SetWinEventHook: create/destroy/move/foreground
+└─ dwm.rs               // Mica, corners, dark mode
+```
+
+Отдельный крейт создаём, когда появится второй потребитель (tray + UI). До этого — модули в `cli`/`desktop`.
+
+---
+
+## 9. UI-контракт (на будущее)
+
+UI не вызывает COM и не знает про `windows`. Он работает с фасадом:
+
+```rust
+pub struct Engine { /* ... */ }
+
+impl Engine {
+    pub fn snapshot(&self) -> Result<SessionSnapshot>;
+    pub fn restore_last(&self) -> Result<RestoreReport>;
+    pub fn presets(&self) -> Result<Vec<PresetMeta>>;
+    pub fn restore_preset(&self, id: Uuid) -> Result<RestoreReport>;
+    pub fn subscribe(&self) -> Receiver<EngineEvent>;
+}
+
+pub enum EngineEvent {
+    SessionChanged(SessionSnapshot),
+    RestoreProgress { window: usize, tab: usize, total_tabs: usize },
+    RestoreFinished(RestoreReport),
+    ExplorerRestarted,
+    Error(EngineError),
+}
+```
+
+Правила:
+
+* движок живёт на своём потоке, UI — на главном (STA);
+* UI получает события и рисует; никаких блокирующих вызовов в обработчике события;
+* «долгие» операции (restore) — через движок, прогресс — событиями;
+* UI-стек (Slint/D2D) выбирается в M4 и не влияет на этот контракт.
+
+---
+
+## 10. Ошибки и логи
+
+* `core`: `thiserror`, доменные enum'ы, без `anyhow`.
+* `explorer`: `ExplorerError` хранит `HResult`, операцию, `hwnd`, `tab_index`. В UI отдаём человеческий текст, HRESULT — в лог.
+* `store`: `StoreError { Io, Serde, SchemaTooNew, Corrupt }`.
+* `cli`/`desktop`: `anyhow` только на верхнем уровне.
+* Логи: `tracing` + `tracing-subscriber`, JSON-опционально; поля `op`, `hwnd`, `index`, `location`, `ms`.
+* Ротация: файл 5 МБ × 3.
+* Паника: `panic = "abort"`; перед abort — `tracing::error!` через hook (без восстановления состояния).
+
+---
+
+## 11. Тестирование
+
+| Уровень | Что | Как |
+|---|---|---|
+| unit (core) | `Location::parse`, инварианты, `plan()`, `reconcile()` | таблицы кейсов, без ОС |
+| unit (store) | атомарная запись, чтение битого файла, миграции | `tempfile` |
+| unit (explorer) | классификация путей, маппинг HRESULT | без Explorer |
+| integration | capture → restore на временном окне | фича `integration`, `#[ignore]`, всегда закрывает своё окно |
+| smoke | `wxp doctor` на живой системе | ручной/CI на self-hosted |
+
+Правила интеграционных тестов:
+
+* никогда не трогаем окна пользователя;
+* создаём своё окно `explorer.exe /n,C:\Windows`, работаем только с ним по HWND;
+* в конце — `WM_CLOSE` + проверка, что окно исчезло;
+* таймауты теста — 30 с.
+
+Фейки для core-тестов: `FakeExplorer` (Vec), `MemoryStore` (HashMap).
+
+---
+
+## 12. Конвенции и линты
+
+* edition 2024, MSRV 1.85 (локально 1.97).
+* `#![forbid(unsafe_code)]` в `core` и `store`.
+* `clippy.toml`: `disallowed-methods = ["std::process::exit"]`, `disallowed-types = ["std::sync::Mutex"]`? Нет — мьютексы нужны; ограничимся `unwrap_used`/`expect_used` через `#![deny]` в либах.
+* `rustfmt.toml`: `max_width = 100`, `imports_granularity = "Module"` (nightly-опция — не включаем; используем stable).
+* Имена: `snake_case` модули, `PascalCase` типы, глаголы в методах (`capture`, `restore`, `plan`).
+* Публичный API крейта — только через `lib.rs` (`pub use`), внутреннее — `pub(crate)`.
+* Один PR = одна фаза/подфаза; сообщения — Conventional Commits (`feat(core): ...`).
+
+---
+
+## 13. Анти-цели (что не делаем)
+
+* Никакого инжекта, патчинга `explorer.exe`, правки системного реестра «для красоты».
+* Никакого `tokio`/async: всё синхронно, событийно, на потоках.
+* Никаких «утилит» (`utils.rs`) — только модули с ответственностью.
+* Никаких трейтов «на будущее» (Clock, Logger, Config).
+* Никакого UI-кода в `core` и никаких `windows`-типов в домене.
+* Никаких фиксированных `sleep` в рабочем коде (только `wait_for` с таймаутом).
+* Никакого хранения состояния в глобалах, кроме неизменяемых путей (`OnceLock`).
+
+---
+
+## 14. Зафиксированные решения (ADR-стиль)
+
+| # | Решение | Альтернатива | Почему |
+|---|---|---|---|
+| 1 | Компаньон поверх Explorer | инжект / замена | риск и сроки; публичные API достаточны |
+| 2 | `IShellWindows` для чтения + UIA для действий | только UIA | UIA-запрос по окну ~2 с, COM — 2–20 мс |
+| 3 | JSON-файлы на сущность | SQLite | объёмы единицы, проще бэкап и диффы |
+| 4 | Один MTA-worker для UIA | вызовы с UI-потока | не подвешивать интерфейс, кеш в одном месте |
+| 5 | Без async runtime | tokio | нет сетевых/параллельных задач, только блокирующие вызовы |
+| 6 | CLI-first, UI позже | сразу UI | ядро проверяется без UI, меньше мусора |
+| 7 | `Location` как enum + `Raw` | только String | типизация + forward-compat |
+| 8 | Планировщик отдельно от исполнителя | всё в одном | тестируемость и предсказуемость |
