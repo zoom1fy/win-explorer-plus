@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_BACK,
+    GetKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_BACK,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_SPACE, VK_UP,
+    VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
@@ -230,16 +230,16 @@ impl App {
             RegisterHotKey(
                 Some(self.hwnd),
                 HOTKEY_ID,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                u32::from(VK_SPACE.0),
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                u32::from(b'E'),
             )
         } {
             Ok(()) => self.hotkey_registered = true,
             Err(error) => {
-                tracing::warn!(%error, "failed to register Ctrl+Alt+Space");
+                tracing::warn!(%error, "failed to register Ctrl+Shift+E");
                 self.tray.notify(
                     APP_TITLE,
-                    "Ctrl+Alt+Space is already in use by another application.",
+                    "Ctrl+Shift+E is already in use by another application.",
                     true,
                 );
             }
@@ -372,7 +372,7 @@ impl App {
                 menu,
                 MF_STRING,
                 MENU_PALETTE,
-                "Open palette  (Ctrl+Alt+Space)",
+                "Open palette  (Ctrl+Shift+E)",
             );
             append_item(menu, MF_SEPARATOR, 0, "");
             append_item(

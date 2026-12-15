@@ -557,7 +557,7 @@ crates/desktop/src/
   реестр, а не `settings.json`.
 * Палитра (`palette.rs`, `tab_index.rs`): скрытое `WS_POPUP`-окно
   (`WxpPaletteWindow`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `WM_NCCALCSIZE` без рамки,
-  `WM_NCHITTEST=HTCLIENT`); по `Ctrl+Alt+Space` (`RegisterHotKey` на окне трея) или
+  `WM_NCHITTEST=HTCLIENT`); по `Ctrl+Shift+E` (`RegisterHotKey` на окне трея) или
   пункту меню показывается в верхней части монитора с курсором. Отрисовка —
   Direct2D и DirectWrite (Segoe UI Variable с fallback на Segoe UI), DWM transient
   backdrop (`DWMSBT_TRANSIENTWINDOW`), `DWMWCP_ROUND`,

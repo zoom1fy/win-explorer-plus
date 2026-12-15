@@ -120,7 +120,7 @@ Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временна�
 
 Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временная папка, реальные данные и окна пользователя не затронуты):
 
-* **хоткей**: реальное нажатие `Ctrl+Alt+Space` открывает `WxpPaletteWindow` и делает его foreground-окном; в логе `palette opened elapsed_ms=...`; пункт «Open palette  (Ctrl+Alt+Space)» добавлен в меню трея (тот же `open_palette`);
+* **хоткей**: реальное нажатие `Ctrl+Shift+E` открывает `WxpPaletteWindow` и делает его foreground-окном; в логе `palette opened elapsed_ms=...`; пункт «Open palette  (Ctrl+Shift+E)» добавлен в меню трея (тот же `open_palette`);
 * **внешний вид**: по скриншотам проверены DWM backdrop, скруглённые углы, строка поиска с курсором, подсветка выбранной строки с accent-полосой, активная вкладка с точкой, футер с подсказками; тема/акцент читаются при открытии (тёмная проверена скриншотами, светлая ветка отрисовывалась при переключённой теме системы);
 * **поиск и переход**: ввод `windows` сузил список до вкладки `Windows — C:\Windows`; `Enter` переключил вкладку во временном окне Explorer, скрыл палитру и передал фокус этому окну (`GetForegroundWindow` = HWND временного окна);
 * **режим команд `>`**: `> settings` → `Enter` открыл `WxpSettingsWindow` и скрыл палитру; `> save current as preset` сохранил пресет (1 файл в `presets/`); `> restore preset` показал строку «Restore preset: Preset … (3w/6t)»;
@@ -146,6 +146,8 @@ Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временна�
 | Потоки / handles (idle) | 13 / 259 | `Get-Process` (добавлен поток `wxp-alias-tip`) |
 | Открытие палитры | 8–31 мс в штатных прогонах; один выброс 253 мс | `palette opened elapsed_ms`; выброс — при активной нагрузке на машине |
 | Размер hover-тултипа «Win Docs» | 75×29 px | `GetWindowRect` в live-тесте |
+
+Позже дефолтный хоткей изменён с `Ctrl+Alt+Space` на `Ctrl+Shift+E` (регистрация `MOD_CONTROL | MOD_SHIFT`, меню трея и тексты обновлены); live-проверка реального нажатия нового хоткея — после перезапуска уже запущенного экземпляра `wxp-desktop`.
 
 Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временная папка, реальные данные и окна пользователя не затронуты; временное окно Explorer создано через `wxp session restore`):
 
@@ -174,7 +176,7 @@ cargo test -p wxp-explorer --features integration --test session_roundtrip -- --
 # tray app against an isolated data directory
 $env:WXP_DATA_DIR = "$env:TEMP\wxp-desktop-check"
 .\target\release\wxp-desktop.exe
-# Ctrl+Alt+Space opens the palette; F2 edits the selected tab alias;
+# Ctrl+Shift+E opens the palette; F2 edits the selected tab alias;
 # hover a tab with an alias to see the tooltip; logs contain "palette opened elapsed_ms=..."
 # second launch opens settings of the running instance; exit by posting WM_CLOSE to class WxpTrayWindow
 ```

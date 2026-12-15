@@ -52,7 +52,7 @@ Key non-negotiables:
 Phase 0 (foundation), phase 1 (sessions), phase 2 (presets, aliases, history),
 phase 3 (`wxp-desktop`: tray, autostart, autosave, settings, post-reboot restore
 prompt, shared `wxp-logging`), phase 4 (native Win32 + Direct2D/DirectWrite
-command palette, global `Ctrl+Alt+Space` hotkey, shared tab cache, `>` command
+command palette, global `Ctrl+Shift+E` hotkey, shared tab cache, `>` command
 mode) and phase 5 (live tab aliases in the palette, `aliases.json`, LCS
 reconciliation, native hover tooltip) are complete.
 The overlay strip (5.3-5.4) is deliberately deferred per the roadmap fallback;
