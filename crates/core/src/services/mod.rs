@@ -8,6 +8,7 @@
 //! * [`plan_restore`] — pure restore planning (geometry, clamping, validation);
 //! * [`restore_windows`] — shared restore routine used by sessions and presets.
 
+mod autosave;
 mod preset;
 mod restore;
 mod session;
@@ -15,6 +16,7 @@ mod session;
 #[cfg(test)]
 mod test_support;
 
+pub use autosave::{AutosaveDecision, AutosaveTracker};
 pub use preset::{PresetError, PresetService};
 pub use restore::{
     PlannedWindow, RestoreFailure, RestorePlan, RestorePolicy, RestoreReport, RestoreSink,

@@ -17,7 +17,7 @@ pub use domain::{
 };
 pub use ports::{Explorer, ExplorerError, PresetStore, SessionStore, StoreError};
 pub use services::{
-    PlannedWindow, PresetError, PresetService, RestoreFailure, RestorePlan, RestorePolicy,
-    RestoreReport, RestoreSink, RestoreStage, RestoreWarning, SessionError, SessionService,
-    plan_restore, restore_windows,
+    AutosaveDecision, AutosaveTracker, PlannedWindow, PresetError, PresetService, RestoreFailure,
+    RestorePlan, RestorePolicy, RestoreReport, RestoreSink, RestoreStage, RestoreWarning,
+    SessionError, SessionService, plan_restore, restore_windows,
 };
