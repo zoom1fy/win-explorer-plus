@@ -266,12 +266,22 @@ impl Worker {
         if !win32::is_window(slot.window.get()) {
             return Err(ExplorerError::WindowGone);
         }
+        // Minimized Explorer windows do not expose their XAML tab strip to UIA.
+        if win32::is_minimized(slot.window.get()) {
+            win32::restore_without_activation(slot.window.get());
+            std::thread::sleep(Duration::from_millis(80));
+        }
         self.uia()?.select_tab(slot.window.get(), slot.index)
     }
 
     pub(crate) fn close(&mut self, slot: TabSlot) -> Result<(), ExplorerError> {
         if !win32::is_window(slot.window.get()) {
             return Err(ExplorerError::WindowGone);
+        }
+        // Restore without activation so the palette keeps focus while the tab closes.
+        if win32::is_minimized(slot.window.get()) {
+            win32::restore_without_activation(slot.window.get());
+            std::thread::sleep(Duration::from_millis(80));
         }
         self.uia()?.close_tab(slot.window.get(), slot.index)
     }

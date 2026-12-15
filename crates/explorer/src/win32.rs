@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SW_MAXIMIZE, SW_MINIMIZE,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_MAXIMIZE, SW_MINIMIZE,
     SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
 };
@@ -32,6 +32,23 @@ fn hwnd(handle: isize) -> HWND {
 pub(crate) fn is_window(handle: isize) -> bool {
     // SAFETY: `IsWindow` accepts any handle and returns FALSE for invalid ones.
     unsafe { IsWindow(Some(hwnd(handle))).as_bool() }
+}
+
+pub(crate) fn is_minimized(handle: isize) -> bool {
+    // SAFETY: `IsIconic` accepts any handle and returns FALSE for invalid ones.
+    unsafe { IsIconic(hwnd(handle)).as_bool() }
+}
+
+/// Restores a minimized window without activating it.
+///
+/// Minimized Explorer windows do not expose their XAML tab strip to UI
+/// Automation, so tab actions temporarily restore them first.
+pub(crate) fn restore_without_activation(handle: isize) {
+    // SAFETY: `ShowWindow` on a live window; SW_SHOWNOACTIVATE restores minimized
+    // windows without changing the foreground window.
+    unsafe {
+        let _ = ShowWindow(hwnd(handle), SW_SHOWNOACTIVATE);
+    }
 }
 
 pub(crate) fn window_title(handle: isize) -> String {
