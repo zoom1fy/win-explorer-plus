@@ -131,6 +131,34 @@ Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временна�
 
 Не автоматизировано (покрыто кодом/общими путями): прокрутка колесом и клик по строке мышью (используют те же `row_at`/`select_row`/`activate`, что проверены клавиатурой), выполнение команд «Restore last session», «Save current session» и «Restore preset» из палитры (вызывают те же сервисы, что проверены через CLI/меню в фазах 1–3; `Open settings` и `Save current as preset` проверены live), отдельный скриншот светлой темы после перехода на программный render target, произвольный DPI/многомониторность (DPI-масштабирование читается из монитора курсора).
 
+## Фаза 5 — 2026-12-15
+
+| Метрика | Значение | Как измерено |
+|---|---|---|
+| Размер `wxp-desktop.exe` (release) | **1.13 МБ** | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp.exe` (release) | 1.28 МБ | не изменился |
+| Unit-тесты | **108** (core 57, explorer 4, store 34, desktop 13) | `cargo test --workspace` |
+| Интеграционный тест (3 вкладки) | 1 passed, ~9.0 с | `session_roundtrip --ignored` |
+| Память трея (idle, 3 окна / 5 вкладок) | **24.5 МБ working set / 7.3 МБ private** | `Get-Process` через 4 с после старта; вкл. поток тултипа |
+| Память с открытой палитрой | **38.8 МБ working set / 14.3 МБ private** | первый показ палитры |
+| Idle CPU (autosave poll 1 с + поток тултипа) | **391 мс за 10 с** = 3.9% одного ядра | `TotalProcessorTime`; машина активно использовалась, 3 окна / 5 вкладок |
+| CPU с открытой палитрой | 313 мс за 5 с | `TotalProcessorTime` |
+| Потоки / handles (idle) | 13 / 259 | `Get-Process` (добавлен поток `wxp-alias-tip`) |
+| Открытие палитры | 8–31 мс в штатных прогонах; один выброс 253 мс | `palette opened elapsed_ms`; выброс — при активной нагрузке на машине |
+| Размер hover-тултипа «Win Docs» | 75×29 px | `GetWindowRect` в live-тесте |
+
+Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временная папка, реальные данные и окна пользователя не затронуты; временное окно Explorer создано через `wxp session restore`):
+
+* **F2 live-алиас**: в палитре ввод `windows` выбрал вкладку `C:\Windows` временного окна; `F2` открыл inline-редактор (placeholder «New alias (empty clears)», футер «Enter save alias / Esc cancel / empty clears alias»); ввод `Win Docs` + `Enter` сохранил алиас — строка показывает заголовок `Win Docs` и вторую строку `Windows · C:\Windows`, поиск `win docs` находит вкладку, в `aliases.json` появилась запись `{ window, index: 0, location: C:\Windows, alias: "Win Docs" }`;
+* **отмена и очистка**: `F2` + Backspace×3 + `Esc` оставили палитру открытой и алиас без изменений; `F2` + очистка поля + `Enter` записали пустой `aliases: []` и вернули строке исходный заголовок `Windows`;
+* **перезапуск**: после `WM_CLOSE` и повторного запуска с тем же `WXP_DATA_DIR` палитра по запросу `win docs` снова показывает `Win Docs` — `pending_aliases` из `aliases.json` применились к вкладке при старте;
+* **hover-тултип**: при наведении курсора на вкладку `Windows` временного окна (центр из UIA `BoundingRectangle`) через ~350 мс появилось окно `WxpAliasTip` (visible=true, 75×29 px, тёмный фон, скруглённые углы, текст `Win Docs`); при переходе на вторую вкладку без алиаса и при уводе курсора тултип скрылся и не показывался; в логе `showing alias tooltip window=... index=0 alias=Win Docs`; скриншот проверен;
+* **реконсиляция алиасов**: unit-тесты покрывают LCS (`reconcile`, вставка/удаление/дубликаты/регистр путей), перенос алиаса при навигации вкладки на месте, сдвиг индексов при закрытии вкладки и применение persisted-записей по `(window, location)`; live проверен кросс-перезапуск;
+* **классический тултип не подошёл**: в этом бинаре без манифеста ComCtl32 v6 `tooltips_class32` ANSI-only — `TTM_ADDTOOLW` возвращал 0, `TTM_ADDTOOLA` работал; поэтому сделан собственный GDI-popup `WxpAliasTip` с Unicode-текстом;
+* **очистка**: временное окно Explorer закрыто через UIA `WindowPattern.Close`, temp-папки удалены, на рабочем столе остались окна пользователя; процесс `wxp-desktop` завершён.
+
+Осознанно не сделано в фазе 5: оверлей-полоса поверх WinUI `TabView` (5.3–5.4) — по критерию плана она допускается только при пиксель-перфекте и сохранении нативного hover/scroll/accessibility; выбран разрешённый fallback «алиасы в палитре + тултип», не меняющий Explorer. Junction-алиасы (5.5) пропущены как опциональные. Не автоматизировано: многомониторный/высокий DPI-кейс тултипа (клампинг по work area и масштаб шрифта по DPI реализованы, live проверен текущий монитор), live-проверка переноса алиаса при закрытии/вставке вкладки (покрыта unit-тестами), повторное применение алиасов после смены HWND окна Explorer (ключ по плану — `(hwnd, index)`).
+
 ## Как повторить
 
 ```powershell
@@ -146,6 +174,7 @@ cargo test -p wxp-explorer --features integration --test session_roundtrip -- --
 # tray app against an isolated data directory
 $env:WXP_DATA_DIR = "$env:TEMP\wxp-desktop-check"
 .\target\release\wxp-desktop.exe
-# Ctrl+Alt+Space opens the palette; logs contain "palette opened elapsed_ms=..."
+# Ctrl+Alt+Space opens the palette; F2 edits the selected tab alias;
+# hover a tab with an alias to see the tooltip; logs contain "palette opened elapsed_ms=..."
 # second launch opens settings of the running instance; exit by posting WM_CLOSE to class WxpTrayWindow
 ```

@@ -210,9 +210,10 @@ pub struct Environment { pub monitors: Vec<MonitorInfo> }
 ```rust
 pub fn reconcile(old: &[TabSnapshot], new: &[TabSnapshot]) -> Vec<Option<usize>>;
 // для каждого new[i] возвращает индекс в old (или None), по LCS локаций
+pub fn reconcile_locations(old: &[Location], new: &[Location]) -> Vec<Option<usize>>;
 ```
 
-Функция чистая, покрывается тестами. В M1 не используется (алиасы только в пресетах), но модель уже готова.
+Функции чистые (`wxp-core::domain::alias`), сравнивают локации через `Location::same_target` (пути без учёта регистра) и покрыты тестами. Сейчас `reconcile_locations` используется в `tab_index.rs` для переноса live-алиасов при вставке/удалении/переупорядочивании вкладок; вставшая на место вкладка сохраняет алиас при навигации (если размер полосы не изменился и слот не сопоставлен с другой позицией). Persisted-формат — `AliasSnapshot { schema, aliases: [TabAliasRecord { window, index, location, alias }] }` (`aliases.json`).
 
 ---
 
@@ -464,6 +465,9 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool
 * `shell_handles()` — лёгкое перечисление только HWND для поллинга появления
   окна/вкладки; `shell_entries()` — полное (имя + `LocationURL` с percent-decode,
   а `Document.Folder.Self.Path` только для виртуальных папок).
+* `ExplorerClient::tab_bounds()` (вне порта `Explorer`) читает `BoundingRectangle`
+  элементов `TabItem` через `UIA` на MTA-воркере; используется hover-тултипом
+  алиасов (и пригодится будущему оверлею).
 
 ---
 
@@ -475,6 +479,7 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool
 %APPDATA%\WinExplorerPlus\
 ├─ settings.json
 ├─ session.json
+├─ aliases.json           # live-алиасы вкладок: window + index + location + alias
 ├─ sessions\              # ring из 5 последних: <millis>-<seq>.json
 ├─ presets\
 │  └─ <uuid>.json         # один файл на пресет, имя = id
@@ -527,8 +532,10 @@ crates/desktop/src/
 ├─ monitor.rs         // поток автоснимка: poll → AutosaveTracker → session.json, статус трея,
 │                     // обновление кэша вкладок для открытой палитры
 ├─ palette.rs         // окно палитры: Win32 + Direct2D/DirectWrite, DWM backdrop,
-│                     // рендер, ввод, раскладка, темы
-├─ tab_index.rs       // общий кэш вкладок, фильтрация запросов, команды `>`
+│                     // рендер, ввод, раскладка, темы, inline-редактор алиаса (F2)
+├─ alias_tooltip.rs   // отдельный поток + no-activate popup: hover-тултип алиаса
+├─ tab_index.rs       // общий кэш вкладок, live-алиасы (LCS reconcile), фильтрация,
+│                     // команды `>`
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
 ├─ settings_window.rs // простое Win32-окно настроек (чекбоксы autostart/autosave, OK/Cancel)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
@@ -558,19 +565,38 @@ crates/desktop/src/
   читаются при каждом открытии. Render target — программный
   (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`): это экономит ~45 МБ private bytes по
   сравнению с D3D11-устройством для маленького всплывающего окна. Ввод: `WM_CHAR`
-  (поиск), `WM_KEYDOWN` (навигация, `Ctrl+Del`, `Ctrl+S`, `Esc`),
+  (поиск), `WM_KEYDOWN` (навигация, `Ctrl+Del`, `Ctrl+S`, `F2`, `Esc`),
   `WM_LBUTTONUP`/`WM_MOUSEWHEEL`; `WM_ACTIVATE(WA_INACTIVE)` скрывает палитру при
-  потере фокуса, `TIMER_CARET` мигает курсором.
-* Кэш вкладок (`TabIndex = Arc<Mutex<Vec<TabEntry>>>`) заполняется в `monitor.rs`:
-  `refresh_index` читает `windows()`/`tabs()` через `ExplorerClient` (`IShellWindows`)
-  и `active_tab` (UIA). При открытии палитра сразу показывает кэш и запускает
-  фоновое обновление; пока окно открыто, monitor обновляет кэш каждый poll и шлёт
-  `WM_APP_PALETTE_REFRESH`; закрытая палитра не тратит UIA на лишний скан.
+  потере фокуса, `TIMER_CARET` мигает курсором. `F2` открывает inline-редактор
+  алиаса выбранной вкладки в строке поиска (Enter сохраняет, Esc отменяет, пустое
+  значение снимает алиас); во время редактирования фоновые refresh не перестраивают
+  список, а Enter/Ctrl+Del/Ctrl+S игнорируются.
+* Кэш вкладок (`TabIndex = Arc<Mutex<TabCache>>`, `TabCache { tabs, pending_aliases }`)
+  заполняется в `monitor.rs`: `refresh_index` читает `windows()`/`tabs()` через
+  `ExplorerClient` (`IShellWindows`) и `active_tab` (UIA). При открытии палитра сразу
+  показывает кэш и запускает фоновое обновление; пока окно открыто, monitor обновляет
+  кэш каждый poll и шлёт `WM_APP_PALETTE_REFRESH`; закрытая палитра не тратит UIA на
+  лишний скан. `merge_aliases` переносит алиасы по LCS (`reconcile_locations`) и
+  применяет записи `pending_aliases`, загруженные из `aliases.json` при старте,
+  сопоставляя их по `(window, location)`; неотработанные записи окон, которых сейчас
+  нет, остаются в очереди. Набор live-алиасов сохраняется атомарно при `F2`-правке,
+  закрытии вкладки из палитры и скрытии палитры.
+* Hover-тултип (`alias_tooltip.rs`): отдельный поток `wxp-alias-tip` с насосом
+  сообщений раз в 120 мс проверяет `GetCursorPos`/`WindowFromPoint` (дешёвые Win32
+  вызовы); если курсор неподвижен ≥350 мс в верхней полосе (90 DIP от верха) окна
+  `CabinetWClass` и в кэше есть алиасы, поток через `ExplorerClient` делает
+  `refresh_index` (реконсиляция live-алиасов) и `tab_bounds`, находит вкладку под
+  курсором и показывает алиас в маленьком topmost no-activate popup
+  (`WxpAliasTip`, `WM_NCCALCSIZE=0`, DWM rounded corners, GDI-текст Segoe UI
+  Variable, тёмная/светлая тема). Классический `tooltips_class32` без манифеста
+  ComCtl32 v6 в этом бинаре ANSI-only (`TTM_ADDTOOLW` возвращает 0), поэтому
+  используется собственное окно. Курсор вне вкладки/палитра открыта/поток
+  останавливается — тултип скрывается.
 * Свёрнутое окно Explorer перед UIA-действиями (`activate`/`close`) временно
   восстанавливается `SW_SHOWNOACTIVATE` в `wxp-explorer::win32`, чтобы палитра
   могла переключиться на вкладку или закрыть её, не теряя фокус.
 * Трей-иконка — стандартная `IDI_APPLICATION`; собственный значок — на следующие
-  фазы.
+  фазы. Оверлей-полоса поверх `TabView` отложена (см. `roadmap.md`).
 
 ---
 
@@ -604,7 +630,8 @@ pub enum EngineEvent {
 * UI получает события и рисует; никаких блокирующих вызовов в обработчике события;
 * «долгие» операции (restore) — через движок, прогресс — событиями;
 * UI-стек выбран в фазе 4: нативный Win32 + Direct2D/DirectWrite (без Slint);
-  контракт движка остаётся заделом для оверлея и живых алиасов.
+  live-алиасы реализованы в desktop (фаза 5), контракт движка остаётся заделом
+  для оверлея.
 
 ---
 

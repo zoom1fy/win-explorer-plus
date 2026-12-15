@@ -24,9 +24,11 @@ All of them must be green before a change is considered done.
 
 ```
 crates/core       domain + ports + services   (no Windows, no I/O, no UI)
-crates/store      JSON persistence            (implements PresetStore/SessionStore)
+crates/logging    shared tracing init         (file + stderr)
+crates/store      JSON persistence            (implements PresetStore/SessionStore, aliases.json)
 crates/explorer   COM + UI Automation + Win32 (implements Explorer)
 crates/cli        `wxp` binary, composition root
+crates/desktop    `wxp-desktop` tray app, palette, alias tooltip
 ```
 
 Dependencies point only inwards: adapters → core. Never import an adapter from
@@ -49,13 +51,15 @@ Key non-negotiables:
 
 Phase 0 (foundation), phase 1 (sessions), phase 2 (presets, aliases, history),
 phase 3 (`wxp-desktop`: tray, autostart, autosave, settings, post-reboot restore
-prompt, shared `wxp-logging`) and phase 4 (native Win32 + Direct2D/DirectWrite
+prompt, shared `wxp-logging`), phase 4 (native Win32 + Direct2D/DirectWrite
 command palette, global `Ctrl+Alt+Space` hotkey, shared tab cache, `>` command
-mode) are complete.
-Next: phase 5 — aliases and overlay (see `docs/roadmap.md`).
+mode) and phase 5 (live tab aliases in the palette, `aliases.json`, LCS
+reconciliation, native hover tooltip) are complete.
+The overlay strip (5.3-5.4) is deliberately deferred per the roadmap fallback;
+next: phase 6 — polish and remaining roadmap items (see `docs/roadmap.md`).
 
 The desktop app is a Windows-subsystem binary (`crates/desktop`); its pure logic
 (autosave tracker, startup prompt condition, autostart command line, settings
-sanitizing, palette query filtering) is unit-tested, while Win32 windows
-(settings, palette) are verified live with `WXP_DATA_DIR` pointing to a temporary
-directory.
+sanitizing, palette query filtering, alias reconciliation) is unit-tested, while
+Win32 windows (settings, palette, alias tooltip) are verified live with
+`WXP_DATA_DIR` pointing to a temporary directory.
