@@ -183,7 +183,7 @@ fn default_schema() -> u32 {
     SCHEMA_VERSION
 }
 
-fn validate_label(
+pub(crate) fn validate_label(
     value: &str,
     error: fn(&'static str) -> DomainError,
 ) -> Result<String, DomainError> {

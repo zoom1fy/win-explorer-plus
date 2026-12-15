@@ -11,9 +11,11 @@ pub mod ports;
 pub mod services;
 
 pub use domain::{
-    DomainError, Environment, Location, LocationKind, MAX_LABEL_CHARS, MonitorId, MonitorInfo,
-    ObservedTab, PixelRect, Placement, Preset, PresetMeta, SCHEMA_VERSION, SessionSnapshot,
-    SessionSource, TabSlot, TabSnapshot, UnixSeconds, WindowHandle, WindowInfo, WindowSnapshot,
+    ALIAS_SCHEMA_VERSION, AliasSnapshot, DomainError, Environment, Location, LocationKind,
+    MAX_LABEL_CHARS, MonitorId, MonitorInfo, ObservedTab, PixelRect, Placement, Preset, PresetMeta,
+    SCHEMA_VERSION, SessionSnapshot, SessionSource, TabAliasRecord, TabSlot, TabSnapshot,
+    UnixSeconds, WindowHandle, WindowInfo, WindowSnapshot, reconcile, reconcile_locations,
+    validate_alias,
 };
 pub use ports::{Explorer, ExplorerError, PresetStore, SessionStore, StoreError};
 pub use services::{

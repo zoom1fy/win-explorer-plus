@@ -1,5 +1,6 @@
 //! Domain types shared by every layer.
 
+mod alias;
 mod error;
 mod geometry;
 mod ids;
@@ -7,6 +8,10 @@ mod location;
 mod preset;
 mod session;
 
+pub use alias::{
+    ALIAS_SCHEMA_VERSION, AliasSnapshot, TabAliasRecord, reconcile, reconcile_locations,
+    validate_alias,
+};
 pub use error::DomainError;
 pub use geometry::{Environment, MonitorId, MonitorInfo, PixelRect, Placement};
 pub use ids::{TabSlot, WindowHandle};
