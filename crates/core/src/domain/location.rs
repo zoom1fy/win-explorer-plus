@@ -73,10 +73,15 @@ impl Location {
     }
 
     /// Value to pass to `IWebBrowser2::Navigate2`.
+    ///
+    /// Shell namespace items must be prefixed with `shell:` — `Navigate2`
+    /// rejects a bare `::{CLSID}` with `E_INVALIDARG`.
     pub fn as_navigate_arg(&self) -> Cow<'_, str> {
         match self {
             Self::Path(path) => Cow::Owned(path.to_string_lossy().into_owned()),
-            Self::ShellItem(value) | Self::Raw(value) => Cow::Borrowed(value.as_str()),
+            Self::ShellItem(value) => Cow::Owned(format!("shell:{value}")),
+            Self::Raw(value) if value.starts_with("::{") => Cow::Owned(format!("shell:{value}")),
+            Self::Raw(value) => Cow::Borrowed(value.as_str()),
         }
     }
 
@@ -254,6 +259,19 @@ mod tests {
         assert!(a.same_target(&b));
 
         assert!(!left.same_target(&a));
+    }
+
+    #[test]
+    fn builds_navigate_arguments() {
+        let clsid = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        let shell_item = Location::parse(clsid).expect("guid");
+        assert_eq!(shell_item.as_navigate_arg(), format!("shell:{clsid}"));
+
+        let moniker = Location::parse("shell:Downloads").expect("moniker");
+        assert_eq!(moniker.as_navigate_arg(), "shell:Downloads");
+
+        let path = Location::parse(r"C:\Windows").expect("path");
+        assert_eq!(path.as_navigate_arg(), r"C:\Windows");
     }
 
     #[test]

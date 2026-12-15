@@ -19,7 +19,8 @@ pub trait Explorer {
 
     fn active_tab(&self, window: WindowHandle) -> Result<Option<usize>, ExplorerError>;
 
-    /// Opens a new Explorer window at a neutral location.
+    /// Opens a new Explorer window at a neutral location and waits until it
+    /// has a live shell browser.
     fn open_window(&self) -> Result<WindowHandle, ExplorerError>;
 
     /// Opens a new tab in `window` and returns its slot.
@@ -37,6 +38,9 @@ pub trait Explorer {
         rect: PixelRect,
         placement: Placement,
     ) -> Result<(), ExplorerError>;
+
+    /// Brings a window to the foreground. Failures are not critical.
+    fn focus_window(&self, window: WindowHandle) -> Result<(), ExplorerError>;
 
     fn environment(&self) -> Result<Environment, ExplorerError>;
 }
@@ -64,6 +68,9 @@ pub enum ExplorerError {
     #[error("UI Automation is not available")]
     UiaUnavailable,
 
+    #[error("UI Automation error in {op}: {message}")]
+    Uia { op: &'static str, message: String },
+
     #[error("the window no longer exists")]
     WindowGone,
 
@@ -73,8 +80,14 @@ pub enum ExplorerError {
     #[error("unsupported operation: {0}")]
     Unsupported(&'static str),
 
+    #[error("path does not exist: {0}")]
+    PathNotFound(String),
+
     #[error("no Explorer windows found")]
     NoWindows,
+
+    #[error("the Explorer worker is not available")]
+    WorkerUnavailable,
 
     #[error("{0}")]
     Other(String),
@@ -83,6 +96,13 @@ pub enum ExplorerError {
 impl ExplorerError {
     pub fn com(op: &'static str, hresult: i32) -> Self {
         Self::Com { op, hresult }
+    }
+
+    pub fn uia(op: &'static str, message: impl Into<String>) -> Self {
+        Self::Uia {
+            op,
+            message: message.into(),
+        }
     }
 }
 

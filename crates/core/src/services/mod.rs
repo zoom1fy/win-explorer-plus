@@ -1,10 +1,21 @@
 //! Application services.
 //!
 //! These orchestrate the ports (`Explorer`, `PresetStore`, `SessionStore`) and
-//! contain no operating-system code. Implemented in phase 1:
+//! contain no operating-system code:
 //!
-//! * `SessionService` — capture and restore a full session;
-//! * `PresetService` — save/list/restore/rename/delete named presets.
-//!
-//! Both will delegate to a single shared `restore_windows` routine so the
-//! restore logic exists in exactly one place.
+//! * [`SessionService`] — capture and restore a full session;
+//! * [`plan_restore`] — pure restore planning (geometry, clamping, validation);
+//! * [`restore_windows`] — shared restore routine used by sessions and, in
+//!   phase 2, presets.
+
+mod restore;
+mod session;
+
+#[cfg(test)]
+mod test_support;
+
+pub use restore::{
+    PlannedWindow, RestoreFailure, RestorePlan, RestorePolicy, RestoreReport, RestoreSink,
+    RestoreStage, RestoreWarning, plan_restore, restore_windows,
+};
+pub use session::{SessionError, SessionService};

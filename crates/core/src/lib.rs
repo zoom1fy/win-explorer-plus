@@ -11,8 +11,12 @@ pub mod ports;
 pub mod services;
 
 pub use domain::{
-    Environment, Location, LocationKind, MAX_LABEL_CHARS, MonitorId, MonitorInfo, ObservedTab,
-    PixelRect, Placement, Preset, PresetMeta, SCHEMA_VERSION, SessionSnapshot, SessionSource,
-    TabSlot, TabSnapshot, WindowHandle, WindowInfo, WindowSnapshot,
+    DomainError, Environment, Location, LocationKind, MAX_LABEL_CHARS, MonitorId, MonitorInfo,
+    ObservedTab, PixelRect, Placement, Preset, PresetMeta, SCHEMA_VERSION, SessionSnapshot,
+    SessionSource, TabSlot, TabSnapshot, WindowHandle, WindowInfo, WindowSnapshot,
 };
 pub use ports::{Explorer, ExplorerError, PresetStore, SessionStore, StoreError};
+pub use services::{
+    PlannedWindow, RestoreFailure, RestorePlan, RestorePolicy, RestoreReport, RestoreSink,
+    RestoreStage, RestoreWarning, SessionError, SessionService, plan_restore, restore_windows,
+};
