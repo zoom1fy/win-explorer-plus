@@ -13,6 +13,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo build --workspace --release
+
+# live integration test (creates and closes its own scratch Explorer window)
+cargo test -p wxp-explorer --features integration --test session_roundtrip -- --ignored --nocapture
 ```
 
 All of them must be green before a change is considered done.
@@ -44,5 +47,6 @@ Key non-negotiables:
 
 ## Current phase
 
-Phase 0 is complete: workspace, lints, CI, `wxp doctor`.
-Next: phase 1 — session capture/restore (see `docs/roadmap.md`).
+Phase 0 (workspace, lints, CI, `wxp doctor`) and phase 1 (session capture/restore,
+`wxp session ...` CLI and the live integration test) are complete.
+Next: phase 2 — presets (see `docs/roadmap.md`).

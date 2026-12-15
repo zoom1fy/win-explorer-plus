@@ -11,8 +11,8 @@
 | Фаза | Что | Статус |
 |---|---|---|
 | 0 | Каркас workspace, линты, CI, `wxp doctor` | ✅ готово |
-| 1 | Сессии: снимок и восстановление всех окон/вкладок | ⏳ следующая |
-| 2 | Пресеты: именованные наборы, CRUD, восстановление | — |
+| 1 | Сессии: снимок и восстановление всех окон/вкладок | ✅ готово |
+| 2 | Пресеты: именованные наборы, CRUD, восстановление | ⏳ следующая |
 | 3 | Трей, автозапуск, автоснимок | — |
 | 4 | Палитра вкладок по хоткею | — |
 | 5 | Алиасы и оверлей-полоса | — |
@@ -36,10 +36,28 @@ cargo run -p wxp-cli -- doctor --json
 ## CLI
 
 ```
-wxp doctor [--json]     # диагностика окружения и интеграции с проводником
+wxp doctor [--json]                          # диагностика окружения и интеграции
+wxp session capture [--out <file>]           # снять все окна и вкладки в session.json
+wxp session show [<file>] [--json]           # показать сохранённую сессию
+wxp session restore [<file>] [--dry-run] [--no-bounds] [--yes]
 ```
 
-Команды сессий и пресетов появятся в фазах 1–2.
+`session restore` без `--yes` спрашивает подтверждение, `--dry-run` печатает
+план и ничего не открывает. Код возврата `3` означает частичное восстановление
+(подробности — в отчёте).
+
+Настройка пути данных: переменная `WXP_DATA_DIR` (по умолчанию
+`%APPDATA%\WinExplorerPlus`).
+
+## Тесты
+
+```powershell
+cargo test --workspace
+cargo test -p wxp-explorer --features integration --test session_roundtrip -- --ignored --nocapture
+```
+
+Интеграционный тест создаёт собственное временное окно Explorer, снимает его,
+закрывает и восстанавливает; чужие окна не затрагиваются.
 
 ## Структура
 
@@ -70,6 +88,7 @@ docs/
 * [План разработки](docs/roadmap.md)
 * [Метрики](docs/metrics.md)
 * [ADR-0001](docs/adr/0001-architecture.md)
+* Правила для агентов: [`AGENTS.md`](AGENTS.md) и [`.opencode/skills/rust-best-practices`](.opencode/skills/rust-best-practices/SKILL.md)
 
 ## Лицензия
 

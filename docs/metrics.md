@@ -12,10 +12,48 @@
 | `IShellWindows` (1 окно / 1 вкладка) | **15–16 мс** | поле `explorer.elapsed_ms` |
 | `CoCreateInstance(IUIAutomation)` | **4 мс** | поле `uia.elapsed_ms` |
 | Проверка записи в data dir | **< 1 мс** | поле `data.probe_ms` |
-| Бинарь: дубли зависимостей | `windows-sys` 0.61/0.101, `syn` 2/3 | `cargo tree -d` |
 
 Профиль release: `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`,
 `panic = "abort"`, `strip = true`.
+
+## Фаза 1 — 2026-12-15
+
+| Метрика | Значение | Как измерено |
+|---|---|---|
+| Размер `wxp.exe` (release) | **1.19 МБ** | с COM + UIA + clap |
+| Unit-тесты | **56** (core 38, explorer 4, store 14) | `cargo test --workspace` |
+| Интеграционный тест (3 вкладки) | **7.6–8.9 с**, 3 прогона подряд зелёные | `session_roundtrip --ignored` |
+| `session capture`, release | 1 окно / 2 вкладки — **343 мс**; 3 окна / 6 вкладок — **1020 мс** | вывод команды |
+| Чтение вкладок окна (после оптимизации) | **32–35 мс** | `RUST_LOG=wxp_explorer=debug` |
+| Поиск `TabView` через UIA (первый раз на окно) | **~250 мс** | `read active tab` |
+| `session restore`, 2 вкладки | **~4.1 с**: окно ~1.8 с, вкладка ~1.25 с, активация ~0.25 с | `RUST_LOG=wxp_explorer=debug` |
+| Пиковый working set `wxp doctor` | 13.6 МБ (фаза 0, без UIA-клиента) | опрос процесса |
+
+### Что выяснилось на живом Explorer (и заложено в код)
+
+* `IWebBrowser2::Navigate2` **отклоняет голый `::{CLSID}`** (`E_INVALIDARG`).
+  Для элементов пространства имён нужен префикс `shell:::{CLSID}`;
+  `Location::as_navigate_arg` добавляет его автоматически.
+* Опциональные `VARIANT*` в `Navigate2` нельзя передавать как `nullptr` —
+  stub возвращает `0x800706F4`. Передаём настоящие пустые `VARIANT`.
+* Только что созданная вкладка ещё грузит стартовую страницу: `Navigate2` может
+  вернуть `ERROR_BUSY` (`0x800700AA`). `Worker::navigate` повторяет попытку
+  каждые 80 мс до 4 с.
+* `WM_CLOSE` у многовакладочного окна закрывает **активную вкладку**, а не окно.
+  Для закрытия окна целиком используется UIA `WindowPattern.Close`
+  (`ExplorerClient::close_window`).
+* `explorer.exe /n,...`, запущенный из стороннего процесса, на этой машине
+  создаёт отдельный процесс `explorer.exe` (~200 МБ), который завершается через
+  несколько минут после закрытия окна. Поэтому восстановление 10 окон временно
+  поднимет 10 процессов; путь открытия окна стоит пересмотреть в фазе 3.
+* Свёрнутое окно может не отдавать XAML-полосу вкладок через UIA — активная
+  вкладка тогда `None` (0), снимок при этом не падает.
+* Полный обход дерева UIA от окна (~2 с) не используется: поиск `TabView`
+  идёт BFS по `TreeScope::Children` (~250 мс один раз на окно), дальнейшие
+  запросы скоупятся его поддеревом (единицы миллисекунд).
+* Временное чтение путей: `LocationURL` (одно свойство) + percent-decode для
+  файловых папок; цепочка `Document.Folder.Self.Path` — только для виртуальных
+  (`::{CLSID}`), где URL пустой. Это убрало ~280 мс на перечисление.
 
 ## Как повторить
 
@@ -23,8 +61,9 @@
 cargo build --workspace --release
 .\target\release\wxp.exe doctor
 .\target\release\wxp.exe doctor --json
-(Measure-Command { .\target\release\wxp.exe doctor | Out-Null }).TotalMilliseconds
+$env:RUST_LOG = "wxp_explorer=debug,wxp=info"
+.\target\release\wxp.exe session capture
+.\target\release\wxp.exe session show
+.\target\release\wxp.exe session restore --dry-run
+cargo test -p wxp-explorer --features integration --test session_roundtrip -- --ignored --nocapture
 ```
-
-Для фаз 1–2 сюда добавятся: время снимка 20 вкладок, время восстановления
-10 вкладок, память процесса при активном движке.

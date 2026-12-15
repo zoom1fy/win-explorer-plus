@@ -44,7 +44,7 @@
 
 Правила зависимостей:
 
-* `core` не зависит ни от чего, кроме `serde`, `thiserror`, `uuid`.
+* `core` не зависит ни от чего, кроме `serde`, `thiserror`, `uuid` и фасада `tracing` (только события и спаны, без I/O).
 * `store` и `explorer` зависят только от `core`.
 * `cli`/`desktop` зависят от всех и являются **единственным** местом, где создаются конкретные реализации.
 * `windows` (крейт) не протекает в `core`: на границе — newtype'ы `WindowHandle`, `TabSlot`.
@@ -112,6 +112,8 @@ impl Location {
 ```
 
 Почему enum с `Raw`: новые/неизвестные формы не должны теряться при сохранении. `Raw` — страховка, а не свалка.
+
+`as_navigate_arg` для `ShellItem` (и для `Raw`, начинающегося с `::{`) возвращает `shell:::{GUID}`: `Navigate2` не принимает голый `::{GUID}` (`E_INVALIDARG`).
 
 Валидация при `parse`:
 
@@ -225,6 +227,7 @@ pub trait Explorer {
     fn activate(&self, slot: TabSlot) -> Result<(), ExplorerError>;
     fn close(&self, slot: TabSlot) -> Result<(), ExplorerError>;
     fn set_bounds(&self, w: WindowHandle, r: PixelRect, p: Placement) -> Result<(), ExplorerError>;
+    fn focus_window(&self, w: WindowHandle) -> Result<(), ExplorerError>;
 
     fn environment(&self) -> Result<Environment, ExplorerError>;
 }
@@ -284,7 +287,7 @@ impl PresetService<'_> {
 ### 5.1. Планировщик восстановления (чистый)
 
 ```rust
-pub fn plan(snapshot: &[WindowSnapshot], env: &Environment, policy: &RestorePolicy) -> RestorePlan;
+pub fn plan_restore(windows: &[WindowSnapshot], env: &Environment) -> RestorePlan;
 
 pub struct RestorePlan { pub windows: Vec<PlannedWindow>, pub warnings: Vec<Warning> }
 pub struct PlannedWindow {
@@ -311,9 +314,6 @@ pub struct PlannedWindow {
 pub struct RestorePolicy {
     pub restore_bounds: bool,      // default true
     pub activate_last: bool,       // default true
-    pub parallel_windows: usize,   // default 1 (безопасно)
-    pub window_timeout: Duration,  // default 5s
-    pub tab_timeout: Duration,     // default 4s
 }
 
 pub trait RestoreSink {
@@ -336,10 +336,10 @@ pub struct RestoreReport {
 Правила исполнителя:
 
 * каждый шаг идемпотентен с точки зрения «не сломать систему»: не закрываем чужие окна, не трогаем вкладки вне плана;
-* таймаут на окно и на вкладку; после таймаута — `RestoreFailure`, идём дальше;
+* ошибка или таймаут на шаге (окно, вкладка, навигация) → `RestoreFailure`, идём дальше;
 * если окно умерло между шагами (`IsWindow == false`) — фиксируем и пропускаем;
 * навигация по вкладке, которая не загрузилась, оставляет вкладку как есть (Home) и попадает в отчёт;
-* отмена: `Arc<AtomicBool>` проверяется между шагами (без async).
+* отмена: пока не нужна (CLI-операция короткая); при появлении UI добавим `Arc<AtomicBool>`, проверяемый между шагами.
 
 ---
 
@@ -349,17 +349,19 @@ pub struct RestoreReport {
 
 ```
 wxp-explorer/
-├─ src/lib.rs           // публичный фасад: ExplorerClient, ExplorerConfig
-├─ src/client.rs        // обёртка над worker-потоком (sync API)
-├─ src/worker.rs        // MTA-поток: CoInitializeEx + UIAutomation + кеш
-├─ src/com/shell.rs     // IShellWindows, IWebBrowser2, IShellFolderViewDual
-├─ src/uia/mod.rs       // поиск TabView, TabItem, AddButton/CloseButton
-├─ src/uia/cache.rs     // HashMap<HWND, TabViewCache> + инвалидация
-├─ src/win32/windows.rs // EnumWindows, IsWindow, GetWindowRect, placement, monitor
-├─ src/win32/dpi.rs     // мониторы, рабочие области, DPI
-├─ src/location.rs      // canonical path → Location (обратная сторона)
-└─ src/errors.rs        // ExplorerError + маппинг HRESULT
+├─ src/lib.rs      // фасад: ExplorerClient, ComGuard, probe
+├─ src/client.rs   // ExplorerClient: поток-воркер + mpsc-канал (sync API), impl Explorer
+├─ src/worker.rs   // MTA-воркер: Worker (Uia + ComGuard), таймауты, ретраи
+├─ src/com.rs      // ComGuard, IShellWindows, IWebBrowser2, IShellFolderViewDual, Navigate2
+├─ src/uia.rs      // IUIAutomation: TabView (BFS + кеш), TabItem, AddButton, CloseButton, WindowPattern
+├─ src/win32.rs    // CabinetWClass + фильтр explorer.exe, rect/placement, мониторы, DPI, focus
+└─ src/probe.rs    // read-only диагностика для `wxp doctor`
 ```
+
+Воркер принимает не перечисление команд, а замыкания `Box<dyn FnOnce(&mut Worker) + Send>`:
+`ExplorerClient::call` упаковывает операцию, отправляет её в канал и ждёт ответ
+через одноразовый канал. Это избавляет от десятка почти одинаковых вариантов
+`enum Command` и не пропускает `UIElement` наружу из потока.
 
 ### 6.2. Почему worker-поток
 
@@ -413,6 +415,25 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool
 * переименование в родной полосе — нет API;
 * работа с окнами Explorer, запущенными от администратора, — UIA может быть недоступен;
 * `TabView` внутри — WinUI 3; при смене разметки возможен fallback на клавиатуру (`SendInput`: Ctrl+T / Ctrl+W / Ctrl+Tab). Fallback реализуем только когда понадобится, но интерфейс порта это допускает.
+
+### 6.6. Проверенные ловушки (заложены в код)
+
+* `Navigate2` не принимает голый `::{CLSID}` (`E_INVALIDARG`) — только `shell:::{CLSID}`.
+* Опциональные `VARIANT*` в `Navigate2` нельзя передавать как `nullptr` —
+  stub отвечает `0x800706F4`. Передаём настоящие пустые `VARIANT`.
+* Только что созданная вкладка ещё грузит стартовую страницу и может вернуть
+  `ERROR_BUSY` (`0x800700AA`) — `Worker::navigate` повторяет вызов каждые 80 мс до 4 с.
+* `WM_CLOSE` у многовакладочного окна закрывает активную вкладку, а не окно.
+  Для закрытия окна целиком — UIA `WindowPattern.Close` (`ExplorerClient::close_window`,
+  вне порта `Explorer`).
+* Свёрнутое окно может не отдавать XAML-полосу вкладок через UIA — активная
+  вкладка тогда `None`, снимок не падает.
+* `explorer.exe /n,...` из стороннего процесса на проверенной машине создаёт
+  отдельный процесс `explorer.exe` (~200 МБ), который завершается через
+  несколько минут после закрытия окна; см. `metrics.md`.
+* `shell_handles()` — лёгкое перечисление только HWND для поллинга появления
+  окна/вкладки; `shell_entries()` — полное (имя + `LocationURL` с percent-decode,
+  а `Document.Folder.Self.Path` только для виртуальных папок).
 
 ---
 
