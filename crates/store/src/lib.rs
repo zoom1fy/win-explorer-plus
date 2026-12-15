@@ -1,0 +1,24 @@
+#![forbid(unsafe_code)]
+//! Persistence for WinExplorer+.
+//!
+//! Layout (under `%APPDATA%\WinExplorerPlus` unless `WXP_DATA_DIR` is set):
+//!
+//! ```text
+//! settings.json
+//! session.json
+//! sessions/     history of auto snapshots
+//! presets/      one <uuid>.json per preset
+//! logs/         wxp.log.YYYY-MM-DD
+//! corrupt/      files that failed to parse
+//! ```
+//!
+//! Every write goes through [`atomic::write_atomic`]: a temporary file, an
+//! `fsync`, then an atomic replace. The previous version is kept as `.bak`.
+
+pub mod atomic;
+pub mod json;
+pub mod paths;
+
+pub use atomic::{quarantine, read_optional, read_with_backup, write_atomic};
+pub use json::{read_json, write_json};
+pub use paths::Paths;
