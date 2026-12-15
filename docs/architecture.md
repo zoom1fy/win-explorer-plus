@@ -455,7 +455,9 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool
   Для закрытия окна целиком — UIA `WindowPattern.Close` (`ExplorerClient::close_window`,
   вне порта `Explorer`).
 * Свёрнутое окно может не отдавать XAML-полосу вкладок через UIA — активная
-  вкладка тогда `None`, снимок не падает.
+  вкладка тогда `None`, снимок не падает; `Worker::activate/close` временно
+  восстанавливает такое окно через `SW_SHOWNOACTIVATE` (без активации), иначе
+  UIA не находит `TabView`.
 * `explorer.exe /n,...` из стороннего процесса на проверенной машине создаёт
   отдельный процесс `explorer.exe` (~200 МБ), который завершается через
   несколько минут после закрытия окна; см. `metrics.md`.
@@ -521,14 +523,18 @@ crates/desktop/src/
 ├─ main.rs            // windows-subsystem бинарь: DPI awareness, single instance (named mutex),
 │                     // регистрация сообщения «показать настройки», скрытое окно трея, message loop
 ├─ app.rs             // App (GWLP_USERDATA): меню трея, команды, фоновые действия
-│                     // (restore/save/preset), настройки, startup-prompt, tray_wnd_proc
-├─ monitor.rs         // поток автоснимка: poll → AutosaveTracker → session.json, статус трея
+│                     // (restore/save/preset), настройки, startup-prompt, палитра, tray_wnd_proc
+├─ monitor.rs         // поток автоснимка: poll → AutosaveTracker → session.json, статус трея,
+│                     // обновление кэша вкладок для открытой палитры
+├─ palette.rs         // окно палитры: Win32 + Direct2D/DirectWrite, DWM backdrop,
+│                     // рендер, ввод, раскладка, темы
+├─ tab_index.rs       // общий кэш вкладок, фильтрация запросов, команды `>`
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
 ├─ settings_window.rs // простое Win32-окно настроек (чекбоксы autostart/autosave, OK/Cancel)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
 ├─ status.rs          // потокобезопасная строка статуса + PostMessage(WM_APP_STATUS)
 ├─ messages.rs        // WM_APP_* идентификаторы
-└─ win.rs             // wide(), HWND ↔ isize
+└─ win.rs             // wide(), HWND ↔ isize, focus()
 ```
 
 * Долгие операции (восстановление, сохранение) идут в отдельных потоках через
@@ -542,8 +548,29 @@ crates/desktop/src/
   `startup.prompt_restore`; значения клампятся (`MIN_POLL_INTERVAL_MS`..`MAX_INTERVAL_MS`),
   битый JSON уходит в `corrupt/` и заменяется дефолтами. Галочка autostart читает/пишет
   реестр, а не `settings.json`.
-* Трей-иконка — стандартная `IDI_APPLICATION`; собственный значок и горячие клавиши
-  (`RegisterHotKey`, палитра) — фаза 4.
+* Палитра (`palette.rs`, `tab_index.rs`): скрытое `WS_POPUP`-окно
+  (`WxpPaletteWindow`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `WM_NCCALCSIZE` без рамки,
+  `WM_NCHITTEST=HTCLIENT`); по `Ctrl+Alt+Space` (`RegisterHotKey` на окне трея) или
+  пункту меню показывается в верхней части монитора с курсором. Отрисовка —
+  Direct2D и DirectWrite (Segoe UI Variable с fallback на Segoe UI), DWM transient
+  backdrop (`DWMSBT_TRANSIENTWINDOW`), `DWMWCP_ROUND`,
+  `DWMWA_USE_IMMERSIVE_DARK_MODE`, `DwmExtendFrameIntoClientArea`; тема и accent
+  читаются при каждом открытии. Render target — программный
+  (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`): это экономит ~45 МБ private bytes по
+  сравнению с D3D11-устройством для маленького всплывающего окна. Ввод: `WM_CHAR`
+  (поиск), `WM_KEYDOWN` (навигация, `Ctrl+Del`, `Ctrl+S`, `Esc`),
+  `WM_LBUTTONUP`/`WM_MOUSEWHEEL`; `WM_ACTIVATE(WA_INACTIVE)` скрывает палитру при
+  потере фокуса, `TIMER_CARET` мигает курсором.
+* Кэш вкладок (`TabIndex = Arc<Mutex<Vec<TabEntry>>>`) заполняется в `monitor.rs`:
+  `refresh_index` читает `windows()`/`tabs()` через `ExplorerClient` (`IShellWindows`)
+  и `active_tab` (UIA). При открытии палитра сразу показывает кэш и запускает
+  фоновое обновление; пока окно открыто, monitor обновляет кэш каждый poll и шлёт
+  `WM_APP_PALETTE_REFRESH`; закрытая палитра не тратит UIA на лишний скан.
+* Свёрнутое окно Explorer перед UIA-действиями (`activate`/`close`) временно
+  восстанавливается `SW_SHOWNOACTIVATE` в `wxp-explorer::win32`, чтобы палитра
+  могла переключиться на вкладку или закрыть её, не теряя фокус.
+* Трей-иконка — стандартная `IDI_APPLICATION`; собственный значок — на следующие
+  фазы.
 
 ---
 
@@ -576,7 +603,8 @@ pub enum EngineEvent {
 * движок живёт на своём потоке, UI — на главном (STA);
 * UI получает события и рисует; никаких блокирующих вызовов в обработчике события;
 * «долгие» операции (restore) — через движок, прогресс — событиями;
-* UI-стек (Slint/D2D) выбирается в M4 и не влияет на этот контракт.
+* UI-стек выбран в фазе 4: нативный Win32 + Direct2D/DirectWrite (без Slint);
+  контракт движка остаётся заделом для оверлея и живых алиасов.
 
 ---
 

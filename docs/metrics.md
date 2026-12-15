@@ -102,6 +102,35 @@ Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временна�
 
 Не автоматизировано (покрыто юнит-тестами/кодом): клики по popup-меню трея (пункты вызывают те же сервисы, что проверены через CLI и UIA-действия), переключение галочки автозапуска в реестре (чтобы не менять HKCU во время теста; `command_line()` покрыт юнит-тестом), визуальный вид иконки трея (стандартная `IDI_APPLICATION`).
 
+## Фаза 4 — 2026-12-15
+
+| Метрика | Значение | Как измерено |
+|---|---|---|
+| Размер `wxp-desktop.exe` (release) | **1.08 МБ** | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp.exe` (release) | 1.28 МБ | не изменился |
+| Unit-тесты | **95** (core 52, explorer 4, store 31, desktop 8) | `cargo test --workspace` |
+| Интеграционный тест (3 вкладки) | 1 passed, ~12.5 с | `session_roundtrip --ignored` |
+| Открытие палитры | **23–31 мс** первый раз, **8–15 мс** повторно | `palette opened elapsed_ms` в `wxp-desktop.log` (debug; цель < 50 мс) |
+| Память трея (idle, 3 окна / 5 вкладок) | **24.4 МБ working set / 7.4 МБ private** | `Get-Process` через 4 с после старта |
+| Память с открытой палитрой | **38.5 МБ working set / 14.3 МБ private** | первый показ палитры; после скрытия 39.0 / 14.7 МБ |
+| Память с hardware D2D (для сравнения) | 59.2 МБ working set / 60.8 МБ private | тот же замер с `D2D1_RENDER_TARGET_TYPE_DEFAULT` |
+| Idle CPU (autosave poll 1 с включён) | **281 мс за 10 с** = 2.8% одного ядра | `TotalProcessorTime`, 3 окна / 5 вкладок |
+| CPU с открытой палитрой | 359 мс за 5 с (базовый poll + обновление кэша + мигание курсора) | `TotalProcessorTime` |
+| Потоки / handles (idle) | 12 / 255 | `Get-Process` |
+
+Live-проверки `wxp-desktop` (release, `WXP_DATA_DIR` = временная папка, реальные данные и окна пользователя не затронуты):
+
+* **хоткей**: реальное нажатие `Ctrl+Alt+Space` открывает `WxpPaletteWindow` и делает его foreground-окном; в логе `palette opened elapsed_ms=...`; пункт «Open palette  (Ctrl+Alt+Space)» добавлен в меню трея (тот же `open_palette`);
+* **внешний вид**: по скриншотам проверены DWM backdrop, скруглённые углы, строка поиска с курсором, подсветка выбранной строки с accent-полосой, активная вкладка с точкой, футер с подсказками; тема/акцент читаются при открытии (тёмная проверена скриншотами, светлая ветка отрисовывалась при переключённой теме системы);
+* **поиск и переход**: ввод `windows` сузил список до вкладки `Windows — C:\Windows`; `Enter` переключил вкладку во временном окне Explorer, скрыл палитру и передал фокус этому окну (`GetForegroundWindow` = HWND временного окна);
+* **режим команд `>`**: `> settings` → `Enter` открыл `WxpSettingsWindow` и скрыл палитру; `> save current as preset` сохранил пресет (1 файл в `presets/`); `> restore preset` показал строку «Restore preset: Preset … (3w/6t)»;
+* **закрытие вкладки**: `Ctrl+Del` закрыл выбранную вкладку `C:\Windows` (2→1 вкладок по `Shell.Application.Windows()`), причём временное окно было свёрнуто — сработало восстановление `SW_SHOWNOACTIVATE` перед UIA; палитра осталась открытой;
+* **сохранение пресета**: `Ctrl+S` скрыл палитру и сохранил пресет (`presets/` = 1 файл);
+* **фокус и мышь**: клик по области поиска не активирует выбранную строку (исправлено); реальный клик по другому окну скрывает палитру через `WM_ACTIVATE(WA_INACTIVE)`; `Esc` скрывает; выход `WM_CLOSE` окну `WxpTrayWindow` завершает процесс;
+* **очистка**: временное окно Explorer закрыто через UIA `WindowPattern.Close`, временные папки удалены, на рабочем столе остались только окна пользователя.
+
+Не автоматизировано (покрыто кодом/общими путями): прокрутка колесом и клик по строке мышью (используют те же `row_at`/`select_row`/`activate`, что проверены клавиатурой), выполнение команд «Restore last session», «Save current session» и «Restore preset» из палитры (вызывают те же сервисы, что проверены через CLI/меню в фазах 1–3; `Open settings` и `Save current as preset` проверены live), отдельный скриншот светлой темы после перехода на программный render target, произвольный DPI/многомониторность (DPI-масштабирование читается из монитора курсора).
+
 ## Как повторить
 
 ```powershell
@@ -117,5 +146,6 @@ cargo test -p wxp-explorer --features integration --test session_roundtrip -- --
 # tray app against an isolated data directory
 $env:WXP_DATA_DIR = "$env:TEMP\wxp-desktop-check"
 .\target\release\wxp-desktop.exe
+# Ctrl+Alt+Space opens the palette; logs contain "palette opened elapsed_ms=..."
 # second launch opens settings of the running instance; exit by posting WM_CLOSE to class WxpTrayWindow
 ```

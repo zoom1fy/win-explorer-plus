@@ -47,12 +47,15 @@ Key non-negotiables:
 
 ## Current phase
 
-Phase 0 (foundation), phase 1 (sessions), phase 2 (presets, aliases, history) and
+Phase 0 (foundation), phase 1 (sessions), phase 2 (presets, aliases, history),
 phase 3 (`wxp-desktop`: tray, autostart, autosave, settings, post-reboot restore
-prompt, shared `wxp-logging`) are complete.
-Next: phase 4 — palette and proper UI (see `docs/roadmap.md`).
+prompt, shared `wxp-logging`) and phase 4 (native Win32 + Direct2D/DirectWrite
+command palette, global `Ctrl+Alt+Space` hotkey, shared tab cache, `>` command
+mode) are complete.
+Next: phase 5 — aliases and overlay (see `docs/roadmap.md`).
 
 The desktop app is a Windows-subsystem binary (`crates/desktop`); its pure logic
 (autosave tracker, startup prompt condition, autostart command line, settings
-sanitizing) is unit-tested, while Win32 windows are verified live with
-`WXP_DATA_DIR` pointing to a temporary directory.
+sanitizing, palette query filtering) is unit-tested, while Win32 windows
+(settings, palette) are verified live with `WXP_DATA_DIR` pointing to a temporary
+directory.
