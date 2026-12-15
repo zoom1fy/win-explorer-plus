@@ -3,13 +3,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use wxp_core::{
     AutosaveDecision, AutosaveTracker, SessionService, SessionSnapshot, SessionSource, SessionStore,
 };
 use wxp_explorer::ExplorerClient;
 use wxp_store::{FileSessionStore, Paths, Settings};
 
+use crate::messages::WM_APP_PALETTE_REFRESH;
 use crate::status::set_status;
+use crate::tab_index::{TabIndex, refresh_index};
+use crate::win;
 
 /// State shared with the autosave monitor thread.
 pub struct MonitorContext {
@@ -22,6 +27,9 @@ pub struct MonitorContext {
     pub busy: Arc<AtomicBool>,
     pub resync: Arc<AtomicBool>,
     pub status: Arc<Mutex<String>>,
+    pub tab_index: TabIndex,
+    pub palette_open: Arc<AtomicBool>,
+    pub palette_hwnd: isize,
 }
 
 /// Handle to the autosave monitor thread. Dropping it stops and joins the thread.
@@ -65,6 +73,9 @@ fn run(context: MonitorContext, shutdown: Arc<AtomicBool>) {
     let service = SessionService::new(context.client.as_ref(), &store);
     let mut tracker = AutosaveTracker::new(debounce, context.last_session.as_ref());
 
+    // Pre-warm the palette cache so the first open already has tabs to show.
+    let _ = refresh_index(context.client.as_ref(), &context.tab_index);
+
     loop {
         if !sleep_interruptible(poll_interval, &shutdown) {
             return;
@@ -73,7 +84,28 @@ fn run(context: MonitorContext, shutdown: Arc<AtomicBool>) {
             let saved = store.load().ok().flatten();
             tracker = AutosaveTracker::new(debounce, saved.as_ref());
         }
-        if context.busy.load(Ordering::SeqCst) || !context.autosave_enabled.load(Ordering::SeqCst) {
+        if context.busy.load(Ordering::SeqCst) {
+            continue;
+        }
+
+        // While the palette is open, keep its tab cache fresh and let it
+        // re-render when the list changes. A closed palette refreshes on open
+        // instead, so idle CPU does not pay for an extra UIA scan per poll.
+        if context.palette_open.load(Ordering::SeqCst)
+            && refresh_index(context.client.as_ref(), &context.tab_index).is_ok()
+            && context.palette_hwnd != 0
+        {
+            // SAFETY: posts to our own palette window; ignored if it is gone.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(win::hwnd(context.palette_hwnd)),
+                    WM_APP_PALETTE_REFRESH,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+        if !context.autosave_enabled.load(Ordering::SeqCst) {
             continue;
         }
 

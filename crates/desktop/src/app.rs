@@ -1,39 +1,54 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_SPACE, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
     GetCursorPos, GetWindowLongPtrW, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND,
     MB_TOPMOST, MB_YESNO, MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING, MessageBoxW,
     PostMessageW, PostQuitMessage, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 use windows::core::PCWSTR;
 use wxp_core::{
-    PresetError, PresetService, PresetStore, RestorePolicy, RestoreSink, RestoreWarning,
-    SessionService, SessionSnapshot, SessionSource, SessionStore, WindowSnapshot, restore_windows,
+    Explorer, PresetError, PresetService, PresetStore, RestorePolicy, RestoreSink, RestoreWarning,
+    SessionService, SessionSnapshot, SessionSource, SessionStore, TabSlot, WindowSnapshot,
+    restore_windows,
 };
 use wxp_explorer::ExplorerClient;
 use wxp_store::{FilePresetStore, FileSessionStore, Paths, Settings};
 
 use crate::autostart;
-use crate::messages::{WM_APP_NOTIFY, WM_APP_PROMPT_RESTORE, WM_APP_STATUS, WM_APP_TRAY};
+use crate::messages::{
+    WM_APP_NOTIFY, WM_APP_PALETTE_REFRESH, WM_APP_PROMPT_RESTORE, WM_APP_STATUS, WM_APP_TRAY,
+};
 use crate::monitor::{MonitorContext, MonitorHandle};
+use crate::palette::Palette;
 use crate::settings_window::SettingsWindow;
 use crate::status::set_status;
+use crate::tab_index::{
+    CommandEntry, PaletteCommand, PaletteData, PaletteItem, TabIndex, refresh_index, remove_tab,
+};
 use crate::tray::Tray;
 use crate::win;
 
+const MENU_PALETTE: usize = 1006;
 const MENU_RESTORE_LAST: usize = 1001;
 const MENU_SAVE_SESSION: usize = 1002;
 const MENU_SAVE_PRESET: usize = 1003;
 const MENU_SETTINGS: usize = 1004;
 const MENU_EXIT: usize = 1005;
 const MENU_PRESET_BASE: usize = 2000;
+const HOTKEY_ID: i32 = 1;
 
 const APP_TITLE: &str = "WinExplorer+";
 
@@ -153,6 +168,10 @@ pub struct App {
     tray: Tray,
     settings_window: Option<SettingsWindow>,
     monitor: Option<MonitorHandle>,
+    palette: Option<Palette>,
+    tab_index: TabIndex,
+    palette_open: Arc<AtomicBool>,
+    hotkey_registered: bool,
 }
 
 impl App {
@@ -164,27 +183,10 @@ impl App {
     ) -> anyhow::Result<Self> {
         let client = Arc::new(ExplorerClient::start()?);
         let tray = Tray::new(hwnd)?;
-
-        let last_session = FileSessionStore::new(paths.clone())
-            .load()
-            .map_err(|error| tracing::warn!(%error, "cannot load session.json"))
-            .ok()
-            .flatten();
         let busy = Arc::new(AtomicBool::new(false));
         let autosave_enabled = Arc::new(AtomicBool::new(settings.autosave.enabled));
         let resync = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(APP_TITLE.to_owned()));
-        let monitor = MonitorHandle::start(MonitorContext {
-            hwnd: win::raw(hwnd),
-            client: Arc::clone(&client),
-            paths: paths.clone(),
-            settings: settings.clone(),
-            last_session,
-            autosave_enabled: Arc::clone(&autosave_enabled),
-            busy: Arc::clone(&busy),
-            resync: Arc::clone(&resync),
-            status: Arc::clone(&status),
-        });
 
         Ok(Self {
             hwnd,
@@ -198,8 +200,71 @@ impl App {
             show_settings_message,
             tray,
             settings_window: None,
-            monitor: Some(monitor),
+            monitor: None,
+            palette: None,
+            tab_index: Arc::new(Mutex::new(Vec::new())),
+            palette_open: Arc::new(AtomicBool::new(false)),
+            hotkey_registered: false,
         })
+    }
+
+    /// Second-stage initialization once `App` lives at its final heap address:
+    /// creates the hidden palette window, registers the global hotkey and
+    /// starts the background monitor (which also feeds the palette tab cache).
+    pub fn start(&mut self, app_ptr: *mut App) {
+        match Palette::create(app_ptr) {
+            Ok(palette) => self.palette = Some(palette),
+            Err(error) => {
+                tracing::warn!(%error, "failed to create the palette window");
+                self.tray
+                    .notify(APP_TITLE, &format!("Palette is unavailable: {error}"), true);
+            }
+        }
+
+        // SAFETY: registers the global hotkey on our own tray window; released in `shutdown`.
+        match unsafe {
+            RegisterHotKey(
+                Some(self.hwnd),
+                HOTKEY_ID,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(VK_SPACE.0),
+            )
+        } {
+            Ok(()) => self.hotkey_registered = true,
+            Err(error) => {
+                tracing::warn!(%error, "failed to register Ctrl+Alt+Space");
+                self.tray.notify(
+                    APP_TITLE,
+                    "Ctrl+Alt+Space is already in use by another application.",
+                    true,
+                );
+            }
+        }
+
+        let last_session = FileSessionStore::new(self.paths.clone())
+            .load()
+            .map_err(|error| tracing::warn!(%error, "cannot load session.json"))
+            .ok()
+            .flatten();
+        let palette_hwnd = self
+            .palette
+            .as_ref()
+            .map(|palette| win::raw(palette.hwnd()))
+            .unwrap_or(0);
+        self.monitor = Some(MonitorHandle::start(MonitorContext {
+            hwnd: self.hwnd_raw(),
+            client: Arc::clone(&self.client),
+            paths: self.paths.clone(),
+            settings: self.settings.clone(),
+            last_session,
+            autosave_enabled: Arc::clone(&self.autosave_enabled),
+            busy: Arc::clone(&self.busy),
+            resync: Arc::clone(&self.resync),
+            status: Arc::clone(&self.status),
+            tab_index: Arc::clone(&self.tab_index),
+            palette_open: Arc::clone(&self.palette_open),
+            palette_hwnd,
+        }));
     }
 
     pub fn settings_hwnd(&self) -> Option<HWND> {
@@ -209,6 +274,17 @@ impl App {
     /// Stops background threads and removes the tray icon; called on WM_CLOSE
     /// while the window still exists.
     pub fn shutdown(&mut self) {
+        if self.hotkey_registered {
+            // SAFETY: releases the hotkey registered in `start`.
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+            }
+            self.hotkey_registered = false;
+        }
+        self.hide_palette();
+        if let Some(palette) = self.palette.take() {
+            palette.destroy();
+        }
         if let Some(monitor) = self.monitor.take() {
             monitor.stop();
         }
@@ -269,6 +345,13 @@ impl App {
 
             append_item(
                 menu,
+                MF_STRING,
+                MENU_PALETTE,
+                "Open palette  (Ctrl+Alt+Space)",
+            );
+            append_item(menu, MF_SEPARATOR, 0, "");
+            append_item(
+                menu,
                 enabled(has_session),
                 MENU_RESTORE_LAST,
                 "Restore last session",
@@ -317,6 +400,7 @@ impl App {
 
     fn handle_command(&mut self, command: usize) {
         match command {
+            MENU_PALETTE => self.open_palette(),
             MENU_RESTORE_LAST => self.restore_last_session(),
             MENU_SAVE_SESSION => self.start_save_session(),
             MENU_SAVE_PRESET => self.start_save_preset(),
@@ -524,6 +608,362 @@ impl App {
             };
             notify(hwnd, APP_TITLE, &text, warning);
         });
+    }
+
+    // ----- command palette -------------------------------------------------
+
+    fn palette_data(&self) -> PaletteData {
+        let tabs = self
+            .tab_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
+        let mut commands = Vec::new();
+        let has_session = FileSessionStore::new(self.paths.clone())
+            .load()
+            .ok()
+            .flatten()
+            .is_some_and(|session| !session.windows.is_empty());
+        if has_session {
+            commands.push(CommandEntry {
+                label: "Restore last session".to_owned(),
+                action: PaletteCommand::RestoreLast,
+            });
+        }
+        commands.push(CommandEntry {
+            label: "Save current session".to_owned(),
+            action: PaletteCommand::SaveSession,
+        });
+        commands.push(CommandEntry {
+            label: "Save current as preset".to_owned(),
+            action: PaletteCommand::SavePreset,
+        });
+        for meta in FilePresetStore::new(self.paths.clone())
+            .list()
+            .unwrap_or_default()
+        {
+            commands.push(CommandEntry {
+                label: format!(
+                    "Restore preset: {} ({}w/{}t)",
+                    meta.name, meta.windows, meta.tabs
+                ),
+                action: PaletteCommand::RestorePreset {
+                    id: meta.id,
+                    name: meta.name,
+                },
+            });
+        }
+        commands.push(CommandEntry {
+            label: "Open settings".to_owned(),
+            action: PaletteCommand::OpenSettings,
+        });
+
+        PaletteData { tabs, commands }
+    }
+
+    pub(crate) fn open_palette(&mut self) {
+        if self.palette.is_none() {
+            self.tray
+                .notify(APP_TITLE, "The palette is unavailable.", true);
+            return;
+        }
+        let started = Instant::now();
+        let data = self.palette_data();
+        if let Some(palette) = self.palette.as_mut() {
+            palette.open(data);
+        }
+        self.palette_open.store(true, Ordering::SeqCst);
+        self.spawn_index_refresh(Duration::ZERO);
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "palette opened"
+        );
+    }
+
+    pub(crate) fn hide_palette(&mut self) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.hide();
+        }
+        self.palette_open.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn toggle_palette(&mut self) {
+        let is_open = self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.is_open());
+        if is_open {
+            self.hide_palette();
+        } else {
+            self.open_palette();
+        }
+    }
+
+    fn spawn_index_refresh(&self, delay: Duration) {
+        let Some(palette) = self.palette.as_ref() else {
+            return;
+        };
+        let client = Arc::clone(&self.client);
+        let index = Arc::clone(&self.tab_index);
+        let hwnd_raw = win::raw(palette.hwnd());
+        thread::spawn(move || {
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            match refresh_index(client.as_ref(), &index) {
+                Ok(()) => {
+                    // SAFETY: posts to our own palette window; ignored if it was destroyed.
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(win::hwnd(hwnd_raw)),
+                            WM_APP_PALETTE_REFRESH,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
+                Err(error) => tracing::debug!(%error, "palette: tab index refresh failed"),
+            }
+        });
+    }
+
+    pub(crate) fn refresh_palette_data(&mut self) {
+        if !self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.is_open())
+        {
+            return;
+        }
+        let data = self.palette_data();
+        if let Some(palette) = self.palette.as_mut() {
+            palette.set_data(data);
+        }
+    }
+
+    pub(crate) fn palette_render(&mut self) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.render();
+        }
+    }
+
+    pub(crate) fn palette_set_active(&mut self) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.set_active();
+        }
+    }
+
+    /// Returns `true` when the palette had focus and just lost it.
+    pub(crate) fn palette_deactivate(&mut self) -> bool {
+        self.palette
+            .as_mut()
+            .is_some_and(|palette| palette.deactivate())
+    }
+
+    pub(crate) fn palette_input_char(&mut self, ch: char) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.push_char(ch);
+        }
+    }
+
+    pub(crate) fn palette_toggle_caret(&mut self) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.toggle_caret();
+        }
+    }
+
+    pub(crate) fn palette_click(&mut self, x: i32, y: i32) {
+        let Some(row) = self
+            .palette
+            .as_ref()
+            .and_then(|palette| palette.row_at(x, y))
+        else {
+            return;
+        };
+        if let Some(palette) = self.palette.as_mut() {
+            palette.select_row(row);
+        }
+        self.palette_activate_selected();
+    }
+
+    pub(crate) fn palette_wheel(&mut self, delta: i32) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.move_selection(if delta > 0 { -3 } else { 3 });
+        }
+    }
+
+    pub(crate) fn palette_key(&mut self, vk: u32) {
+        // SAFETY: GetKeyState reads the calling thread's keyboard state; high bit = pressed.
+        let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+
+        enum KeyAction {
+            None,
+            Hide,
+            Activate,
+            CloseSelected,
+            SavePreset,
+            Move(isize),
+            First,
+            Last,
+            Backspace,
+        }
+
+        let action = {
+            let Some(palette) = self.palette.as_mut() else {
+                return;
+            };
+            if !palette.is_open() {
+                return;
+            }
+            match vk {
+                v if v == u32::from(VK_ESCAPE.0) => KeyAction::Hide,
+                v if v == u32::from(VK_RETURN.0) => KeyAction::Activate,
+                v if v == u32::from(VK_UP.0) => KeyAction::Move(-1),
+                v if v == u32::from(VK_DOWN.0) => KeyAction::Move(1),
+                v if v == u32::from(VK_PRIOR.0) => KeyAction::Move(-(palette.page_size() as isize)),
+                v if v == u32::from(VK_NEXT.0) => KeyAction::Move(palette.page_size() as isize),
+                v if v == u32::from(VK_HOME.0) => KeyAction::First,
+                v if v == u32::from(VK_END.0) => KeyAction::Last,
+                v if v == u32::from(VK_BACK.0) => KeyAction::Backspace,
+                v if v == u32::from(VK_DELETE.0) && ctrl => KeyAction::CloseSelected,
+                v if v == u32::from(b'S') && ctrl => KeyAction::SavePreset,
+                _ => KeyAction::None,
+            }
+        };
+
+        match action {
+            KeyAction::None => {}
+            KeyAction::Hide => self.hide_palette(),
+            KeyAction::Activate => self.palette_activate_selected(),
+            KeyAction::CloseSelected => self.palette_close_selected(),
+            KeyAction::SavePreset => self.palette_save_preset(),
+            KeyAction::Move(delta) => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.move_selection(delta);
+                }
+            }
+            KeyAction::First => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.select_first();
+                }
+            }
+            KeyAction::Last => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.select_last();
+                }
+            }
+            KeyAction::Backspace => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.backspace();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn palette_activate_selected(&mut self) {
+        let Some(item) = self
+            .palette
+            .as_ref()
+            .and_then(|palette| palette.selected_item().cloned())
+        else {
+            self.hide_palette();
+            return;
+        };
+        match item {
+            PaletteItem::Tab(entry) => {
+                let slot = TabSlot {
+                    window: entry.window,
+                    index: entry.tab_index,
+                };
+                match self.client.activate(slot) {
+                    Ok(()) => {
+                        // The palette currently owns the foreground, so our process is
+                        // allowed to hand it to the target Explorer window.
+                        let _ = win::focus(win::hwnd(entry.window.get()));
+                        self.hide_palette();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "palette: cannot switch to the tab");
+                        self.hide_palette();
+                        self.tray.notify(
+                            APP_TITLE,
+                            &format!("Could not switch to the tab: {error}"),
+                            true,
+                        );
+                    }
+                }
+            }
+            PaletteItem::Command(command) => {
+                self.hide_palette();
+                self.run_palette_command(command.action);
+            }
+        }
+    }
+
+    fn run_palette_command(&mut self, command: PaletteCommand) {
+        match command {
+            PaletteCommand::RestoreLast => self.restore_last_session(),
+            PaletteCommand::SaveSession => self.start_save_session(),
+            PaletteCommand::SavePreset => self.start_save_preset(),
+            PaletteCommand::RestorePreset { id, name } => {
+                let store = FilePresetStore::new(self.paths.clone());
+                match store.load(id) {
+                    Ok(Some(preset)) => {
+                        self.start_restore(preset.windows, &format!("Preset \"{name}\""));
+                    }
+                    Ok(None) => self
+                        .tray
+                        .notify(APP_TITLE, "The preset no longer exists.", true),
+                    Err(error) => {
+                        tracing::warn!(%error, preset = %name, "palette: cannot load a preset");
+                        self.tray.notify(
+                            APP_TITLE,
+                            &format!("Could not load the preset: {error}"),
+                            true,
+                        );
+                    }
+                }
+            }
+            PaletteCommand::OpenSettings => self.open_settings(),
+        }
+    }
+
+    pub(crate) fn palette_close_selected(&mut self) {
+        let Some(PaletteItem::Tab(entry)) = self
+            .palette
+            .as_ref()
+            .and_then(|palette| palette.selected_item().cloned())
+        else {
+            return;
+        };
+        let slot = TabSlot {
+            window: entry.window,
+            index: entry.tab_index,
+        };
+        match self.client.close(slot) {
+            Ok(()) => {
+                remove_tab(&self.tab_index, entry.window, entry.tab_index);
+                let data = self.palette_data();
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.set_data(data);
+                }
+                self.spawn_index_refresh(Duration::from_millis(300));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "palette: cannot close the tab");
+                self.tray.notify(
+                    APP_TITLE,
+                    &format!("Could not close the tab: {error}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn palette_save_preset(&mut self) {
+        self.hide_palette();
+        self.start_save_preset();
     }
 
     // ----- settings window -------------------------------------------------
@@ -740,6 +1180,12 @@ pub unsafe extern "system" fn tray_wnd_proc(
         }
         m if m == app.show_settings_message => {
             app.open_settings();
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 == HOTKEY_ID as usize {
+                app.toggle_palette();
+            }
             LRESULT(0)
         }
         WM_CLOSE => {

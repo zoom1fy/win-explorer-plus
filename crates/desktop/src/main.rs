@@ -27,8 +27,10 @@ mod app;
 mod autostart;
 mod messages;
 mod monitor;
+mod palette;
 mod settings_window;
 mod status;
+mod tab_index;
 mod tray;
 mod win;
 
@@ -147,6 +149,7 @@ fn run() -> anyhow::Result<()> {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
     }
+    app.start(app_ptr);
     // Ask about restoring the previous boot's session once the loop is running.
     // SAFETY: posting to our own window; handled by tray_wnd_proc.
     let _ = unsafe {

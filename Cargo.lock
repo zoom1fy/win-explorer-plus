@@ -958,6 +958,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "tracing",
+ "uuid",
  "windows",
  "winreg",
  "wxp-core",
