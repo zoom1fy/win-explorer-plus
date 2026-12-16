@@ -715,6 +715,36 @@ impl Palette {
         let width = m.width as f32;
         let height = m.height as f32;
 
+        let scroll_track_color = if self.dark {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.08,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.07,
+            }
+        };
+        let scroll_thumb_color = if self.dark {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.32,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.28,
+            }
+        };
         // SAFETY: creates solid color brushes on our live render target.
         let (
             text_brush,
@@ -725,6 +755,9 @@ impl Palette {
             border_brush,
             selection_brush,
             accent_brush,
+            scroll_track_brush,
+            scroll_thumb_brush,
+            color_brush,
         ) = unsafe {
             (
                 target.CreateSolidColorBrush(&theme.text, None)?,
@@ -735,6 +768,9 @@ impl Palette {
                 target.CreateSolidColorBrush(&theme.border, None)?,
                 target.CreateSolidColorBrush(&theme.selection, None)?,
                 target.CreateSolidColorBrush(&theme.accent, None)?,
+                target.CreateSolidColorBrush(&scroll_track_color, None)?,
+                target.CreateSolidColorBrush(&scroll_thumb_color, None)?,
+                target.CreateSolidColorBrush(&theme.text, None)?,
             )
         };
 
@@ -756,6 +792,16 @@ impl Palette {
         };
         let editing = self.edit.is_some();
         let command_mode = !editing && self.query.starts_with('>');
+        let query_text_width = if self.query.is_empty() {
+            0.0
+        } else {
+            self.measure_text_width(&self.query, &formats.query)
+        };
+        // Keep the caret visible by showing the tail of a very long query.
+        let query_overflow =
+            (query_text_width - (query_rect.right - query_rect.left - 3.0 * scale)).max(0.0);
+        let mut query_draw_rect = query_rect;
+        query_draw_rect.left -= query_overflow;
         if self.query.is_empty() {
             let placeholder = if editing {
                 PLACEHOLDER_ALIAS
@@ -774,17 +820,12 @@ impl Palette {
                 target,
                 &self.query,
                 &formats.query,
-                &query_rect,
+                &query_draw_rect,
                 &text_brush,
             );
         }
         if self.caret_visible {
-            let text_width = if self.query.is_empty() {
-                0.0
-            } else {
-                self.measure_text_width(&self.query, &formats.query)
-            };
-            let caret_x = (pad + text_width).min(width - pad - 2.0 * scale);
+            let caret_x = (pad + query_text_width).min(width - pad - 2.0 * scale);
             let caret_height = 24.0 * scale;
             let caret_top = (search_h - caret_height) / 2.0;
             // SAFETY: draws a thin caret rectangle into our render target.
@@ -800,17 +841,30 @@ impl Palette {
                 );
             }
         }
-        // SAFETY: draws the separator under the search field (independent of caret blink).
+        // SAFETY: draws the separator or the accent underline while editing an
+        // alias (independent of caret blink).
         unsafe {
-            target.FillRectangle(
-                &D2D_RECT_F {
-                    left: 0.0,
-                    top: search_h - 1.0,
-                    right: width,
-                    bottom: search_h,
-                },
-                &separator_brush,
-            );
+            if editing {
+                target.FillRectangle(
+                    &D2D_RECT_F {
+                        left: pad,
+                        top: search_h - 2.0 * scale,
+                        right: width - pad,
+                        bottom: search_h,
+                    },
+                    &accent_brush,
+                );
+            } else {
+                target.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: search_h - 1.0,
+                        right: width,
+                        bottom: search_h,
+                    },
+                    &separator_brush,
+                );
+            }
         }
 
         // Result list.
@@ -865,7 +919,7 @@ impl Palette {
                 match &self.items[index] {
                     PaletteItem::Tab(tab) => {
                         let left = 28.0 * scale;
-                        let right = width - pad - 16.0 * scale;
+                        let right = width - pad - 29.0 * scale;
                         let title_rect = D2D_RECT_F {
                             left,
                             top: top + 3.0 * scale,
@@ -899,28 +953,24 @@ impl Palette {
                         );
                         if let Some(color) = tab.color {
                             let (red, green, blue) = color_rgb(color);
-                            // SAFETY: creates a solid color brush on our live render target.
-                            let brush = unsafe {
-                                target.CreateSolidColorBrush(
-                                    &D2D1_COLOR_F {
-                                        r: red,
-                                        g: green,
-                                        b: blue,
-                                        a: 1.0,
-                                    },
-                                    None,
-                                )?
+                            let swatch_color = D2D1_COLOR_F {
+                                r: red,
+                                g: green,
+                                b: blue,
+                                a: 1.0,
                             };
-                            let dot = rounded_rect(
-                                width - pad - 20.0 * scale,
-                                top + row_h / 2.0 - 4.0 * scale,
-                                width - pad - 12.0 * scale,
-                                top + row_h / 2.0 + 4.0 * scale,
-                                4.0 * scale,
+                            let swatch = rounded_rect(
+                                width - pad - 23.0 * scale,
+                                top + row_h / 2.0 - 5.0 * scale,
+                                width - pad - 13.0 * scale,
+                                top + row_h / 2.0 + 5.0 * scale,
+                                2.5 * scale,
                             );
-                            // SAFETY: draws the tab color marker into our render target.
+                            // SAFETY: recolors our private brush and fills the swatch.
                             unsafe {
-                                target.FillRoundedRectangle(&dot, &brush);
+                                color_brush.SetColor(&swatch_color);
+                                color_brush.SetOpacity(1.0);
+                                target.FillRoundedRectangle(&swatch, &color_brush);
                             }
                         }
                         if tab.active {
@@ -953,6 +1003,44 @@ impl Palette {
                         );
                     }
                 }
+            }
+        }
+
+        if self.items.len() > m.rows_visible {
+            let list_height = m.rows_visible as f32 * row_h;
+            let track_left = width - 5.0 * scale;
+            let track_right = width - 2.0 * scale;
+            let track_top = list_top + 6.0 * scale;
+            let track_bottom = list_top + list_height - 6.0 * scale;
+            let track_height = (track_bottom - track_top).max(1.0);
+            let track = rounded_rect(
+                track_left,
+                track_top,
+                track_right,
+                track_bottom,
+                1.5 * scale,
+            );
+            let thumb_height = (track_height * m.rows_visible as f32 / self.items.len() as f32)
+                .max((22.0 * scale).min(track_height))
+                .min(track_height);
+            let max_scroll = self.items.len().saturating_sub(m.rows_visible);
+            let fraction = if max_scroll == 0 {
+                0.0
+            } else {
+                self.scroll as f32 / max_scroll as f32
+            };
+            let thumb_top = track_top + (track_height - thumb_height) * fraction;
+            let thumb = rounded_rect(
+                track_left,
+                thumb_top,
+                track_right,
+                thumb_top + thumb_height,
+                1.5 * scale,
+            );
+            // SAFETY: draws the scrollbar track and thumb into our render target.
+            unsafe {
+                target.FillRoundedRectangle(&track, &scroll_track_brush);
+                target.FillRoundedRectangle(&thumb, &scroll_thumb_brush);
             }
         }
 

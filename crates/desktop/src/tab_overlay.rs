@@ -440,6 +440,7 @@ struct OverlayWindow {
     scroll_left_hover: f32,
     scroll_right_hover: f32,
     reveal: f32,
+    last_pointer: Option<(i32, i32)>,
     tracking_mouse: bool,
     owned_by_target: bool,
     pending_add: bool,
@@ -497,6 +498,7 @@ impl OverlayWindow {
             scroll_left_hover: 0.0,
             scroll_right_hover: 0.0,
             reveal: 0.0,
+            last_pointer: None,
             tracking_mouse: false,
             owned_by_target: false,
             pending_add: false,
@@ -701,7 +703,8 @@ impl OverlayWindow {
         let x = placed.x.saturating_add(visual.bounds.x.round() as i32);
         let y = placed.y.saturating_add(visual.bounds.y.round() as i32);
         let w = (visual.bounds.w.round() as i32).max(1);
-        let bounds = PixelRect::new(x, y, w, placed.h).ok()?;
+        let h = (visual.bounds.h.round() as i32).max(1);
+        let bounds = PixelRect::new(x, y, w, h).ok()?;
         Some(OverlayHoverInfo {
             overlay: win::raw(self.hwnd),
             window: WindowHandle::new(self.target_raw)?,
@@ -727,10 +730,70 @@ impl OverlayWindow {
         })
     }
 
+    /// Updates the hovered target from local coordinates and returns whether
+    /// any hover state changed.
+    fn update_hover_at(&mut self, x: i32, y: i32) -> bool {
+        self.update_hover_at_inner(x, y, false)
+    }
+
+    /// Recomputes hover against the post-scroll target layout, so a stationary
+    /// pointer highlights the tab that will end up under it.
+    fn update_hover_at_target(&mut self, x: i32, y: i32) -> bool {
+        self.update_hover_at_inner(x, y, true)
+    }
+
+    fn update_hover_at_inner(&mut self, x: i32, y: i32, use_target: bool) -> bool {
+        let original_tab = self.hover_tab;
+        let original_close = self.hover_close;
+        let original_plus = self.hover_plus;
+        let original_scroll = self.hover_scroll;
+        let initial = self.hit_test_inner(x, y, use_target);
+        let hit = match initial {
+            Hit::Tab {
+                index,
+                close: false,
+            } if original_tab != Some(index) => {
+                // Re-run the hit test so entering an inactive tab's close
+                // button highlights it immediately, without requiring motion.
+                self.hover_tab = Some(index);
+                self.hit_test_inner(x, y, use_target)
+            }
+            other => other,
+        };
+        let (hover_tab, hover_close, hover_plus, hover_scroll) = match hit {
+            Hit::Tab { index, close: true } => (Some(index), Some(index), false, None),
+            Hit::Tab {
+                index,
+                close: false,
+            } => (Some(index), None, false, None),
+            Hit::Plus => (None, None, true, None),
+            Hit::Scroll(direction) => (None, None, false, Some(direction)),
+            Hit::Empty => (None, None, false, None),
+        };
+        let changed = original_tab != hover_tab
+            || original_close != hover_close
+            || original_plus != hover_plus
+            || original_scroll != hover_scroll;
+        self.hover_tab = hover_tab;
+        self.hover_close = hover_close;
+        self.hover_plus = hover_plus;
+        self.hover_scroll = hover_scroll;
+        changed
+    }
+
     fn hit_test(&self, x: i32, y: i32) -> Hit {
+        self.hit_test_inner(x, y, false)
+    }
+
+    fn hit_test_inner(&self, x: i32, y: i32, use_target: bool) -> Hit {
         let px = x as f32;
         let py = y as f32;
-        if self.add_rect.is_some_and(|rect| rect.contains(px, py)) {
+        let add_rect = if use_target {
+            self.add_target.or(self.add_rect)
+        } else {
+            self.add_rect
+        };
+        if add_rect.is_some_and(|rect| rect.contains(px, py)) {
             return Hit::Plus;
         }
         if self.scroll_left.is_some_and(|rect| rect.contains(px, py)) {
@@ -743,13 +806,18 @@ impl OverlayWindow {
             return Hit::Empty;
         }
         for visual in &self.layout {
-            if visual.bounds.w <= 1.0 || !visual.bounds.contains(px, py) {
+            let bounds = if use_target {
+                visual.target
+            } else {
+                visual.bounds
+            };
+            if bounds.w <= 1.0 || !bounds.contains(px, py) {
                 continue;
             }
             let close_visible =
                 visual.active_target > 0.5 || self.hover_tab == Some(visual.tab_index);
             if close_visible {
-                if let Some(close) = Self::close_rect_for(visual.bounds, self.scale) {
+                if let Some(close) = Self::close_rect_for(bounds, self.scale) {
                     if close.contains(px, py) {
                         return Hit::Tab {
                             index: visual.tab_index,
@@ -1466,6 +1534,7 @@ impl OverlayApp {
                 .filter(|raw| !live.contains(raw))
                 .collect();
             for raw in stale {
+                publish_overlay_hover(&hover_registry, raw, None);
                 self.windows.remove(&raw);
             }
             for (window, tabs) in by_window {
@@ -1777,37 +1846,8 @@ impl OverlayApp {
         else {
             return;
         };
-        let initial = overlay.hit_test(x, y);
-        let hit = match initial {
-            Hit::Tab {
-                index,
-                close: false,
-            } if overlay.hover_tab != Some(index) => {
-                // Re-run the hit test so entering an inactive tab's close
-                // button highlights it immediately, without requiring motion.
-                overlay.hover_tab = Some(index);
-                overlay.hit_test(x, y)
-            }
-            other => other,
-        };
-        let (hover_tab, hover_close, hover_plus, hover_scroll) = match hit {
-            Hit::Tab { index, close: true } => (Some(index), Some(index), false, None),
-            Hit::Tab {
-                index,
-                close: false,
-            } => (Some(index), None, false, None),
-            Hit::Plus => (None, None, true, None),
-            Hit::Scroll(direction) => (None, None, false, Some(direction)),
-            Hit::Empty => (None, None, false, None),
-        };
-        let changed = overlay.hover_tab != hover_tab
-            || overlay.hover_close != hover_close
-            || overlay.hover_plus != hover_plus
-            || overlay.hover_scroll != hover_scroll;
-        overlay.hover_tab = hover_tab;
-        overlay.hover_close = hover_close;
-        overlay.hover_plus = hover_plus;
-        overlay.hover_scroll = hover_scroll;
+        overlay.last_pointer = Some((x, y));
+        let changed = overlay.update_hover_at(x, y);
         if !overlay.tracking_mouse {
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1835,6 +1875,7 @@ impl OverlayApp {
             return;
         };
         overlay.tracking_mouse = false;
+        overlay.last_pointer = None;
         if overlay.hover_tab.is_some()
             || overlay.hover_close.is_some()
             || overlay.hover_plus
@@ -1917,6 +1958,11 @@ impl OverlayApp {
         {
             let scale = overlay.scale;
             overlay.scroll_by(direction as f32 * SCROLL_BUTTON_STEP_DIP * scale, now);
+            if let Some((x, y)) = overlay.last_pointer {
+                if overlay.update_hover_at_target(x, y) {
+                    overlay.invalidate();
+                }
+            }
             overlay.invalidate();
             publish_overlay_hover(&registry, overlay_raw, overlay.hover_info());
         }
@@ -1938,6 +1984,11 @@ impl OverlayApp {
         let steps = -(delta as f32 / 120.0).clamp(-3.0, 3.0);
         let scale = overlay.scale;
         overlay.scroll_by(steps * WHEEL_STEP_DIP * scale, now);
+        if let Some((x, y)) = overlay.last_pointer {
+            if overlay.update_hover_at_target(x, y) {
+                overlay.invalidate();
+            }
+        }
         publish_overlay_hover(&registry, win::raw(hwnd), overlay.hover_info());
     }
 
@@ -2791,6 +2842,8 @@ mod tests {
         overlay.hover_close = Some(0);
         assert!(overlay.hover_info().is_none());
         overlay.hover_close = None;
+        // The tooltip hit area matches the tab, not the whole strip height.
+        assert_eq!(info.bounds.h, 34);
 
         // A plain, fully visible title has no tooltip.
         overlay.tabs = vec![entry(0, "Ivan", true)];
@@ -2806,6 +2859,24 @@ mod tests {
         assert!(overlay.layout[0].truncated);
         let info = overlay.hover_info().expect("truncated hover");
         assert_eq!(info.text, long);
+    }
+
+    #[test]
+    fn hover_recomputes_against_target_layout_after_scroll() {
+        let mut overlay = OverlayWindow::new(HWND::default(), HWND::default());
+        overlay.tab_view = Some(rect(0, 0, 900, 38));
+        overlay.tabs = tabs(20, 0);
+        let now = Instant::now();
+        overlay.rebuild_layout(now, false, true);
+        let first = overlay.layout[0].bounds;
+        let x = (first.x + 10.0) as i32;
+        let y = (first.y + first.h / 2.0) as i32;
+        overlay.last_pointer = Some((x, y));
+        assert!(overlay.update_hover_at(x, y));
+        assert_eq!(overlay.hover_tab, Some(0));
+        overlay.scroll_by(SCROLL_BUTTON_STEP_DIP, now);
+        assert!(overlay.update_hover_at_target(x, y));
+        assert_ne!(overlay.hover_tab, Some(0));
     }
 
     #[test]
