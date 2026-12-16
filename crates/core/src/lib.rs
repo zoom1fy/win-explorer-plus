@@ -13,7 +13,7 @@ pub mod services;
 pub use domain::{
     ALIAS_SCHEMA_VERSION, AliasSnapshot, DomainError, Environment, Location, LocationKind,
     MAX_LABEL_CHARS, MonitorId, MonitorInfo, ObservedTab, PixelRect, Placement, Preset, PresetMeta,
-    SCHEMA_VERSION, SessionSnapshot, SessionSource, TabAliasRecord, TabSlot, TabSnapshot,
+    SCHEMA_VERSION, SessionSnapshot, SessionSource, TabAliasRecord, TabColor, TabSlot, TabSnapshot,
     UnixSeconds, WindowHandle, WindowInfo, WindowSnapshot, reconcile, reconcile_locations,
     validate_alias,
 };

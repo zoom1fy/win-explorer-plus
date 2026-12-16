@@ -9,7 +9,7 @@ mod preset;
 mod session;
 
 pub use alias::{
-    ALIAS_SCHEMA_VERSION, AliasSnapshot, TabAliasRecord, reconcile, reconcile_locations,
+    ALIAS_SCHEMA_VERSION, AliasSnapshot, TabAliasRecord, TabColor, reconcile, reconcile_locations,
     validate_alias,
 };
 pub use error::DomainError;

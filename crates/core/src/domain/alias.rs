@@ -3,21 +3,67 @@ use serde::{Deserialize, Serialize};
 use super::session::validate_label;
 use super::{DomainError, Location, TabSnapshot, WindowHandle};
 
-/// Version of the persisted `aliases.json` format.
-pub const ALIAS_SCHEMA_VERSION: u32 = 1;
+/// Version of the persisted `aliases.json` format (v2 adds optional colors and
+/// optional aliases; v1 files with a required alias still load).
+pub const ALIAS_SCHEMA_VERSION: u32 = 2;
+
+/// Built-in tab color tags (RGB values live in the desktop UI layer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Gray,
+}
+
+impl TabColor {
+    pub const ALL: [Self; 8] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Teal,
+        Self::Blue,
+        Self::Purple,
+        Self::Gray,
+    ];
+
+    /// Cycles `None -> Red -> ... -> Gray -> None`.
+    pub fn after(current: Option<Self>) -> Option<Self> {
+        match current {
+            None => Some(Self::ALL[0]),
+            Some(color) => {
+                let index = Self::ALL
+                    .iter()
+                    .position(|item| *item == color)
+                    .unwrap_or(Self::ALL.len() - 1);
+                Self::ALL.get(index + 1).copied()
+            }
+        }
+    }
+}
 
 /// Trims and validates a user-visible tab alias.
 pub fn validate_alias(value: &str) -> Result<String, DomainError> {
     validate_label(value, DomainError::InvalidAlias)
 }
 
-/// Persisted alias of one live Explorer tab, keyed by its window and position.
+/// Persisted label (alias and/or color) of one live Explorer tab, keyed by its
+/// window and position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabAliasRecord {
     pub window: WindowHandle,
     pub index: u32,
     pub location: Location,
-    pub alias: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub color: Option<TabColor>,
 }
 
 impl TabAliasRecord {
@@ -25,20 +71,30 @@ impl TabAliasRecord {
         window: WindowHandle,
         index: u32,
         location: Location,
-        alias: &str,
+        alias: Option<&str>,
+        color: Option<TabColor>,
     ) -> Result<Self, DomainError> {
+        let alias = alias.map(validate_alias).transpose()?;
         let record = Self {
             window,
             index,
             location,
-            alias: validate_alias(alias)?,
+            alias,
+            color,
         };
         record.validate()?;
         Ok(record)
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_alias(&self.alias)?;
+        if self.alias.is_none() && self.color.is_none() {
+            return Err(DomainError::InvalidAlias(
+                "either an alias or a color is required",
+            ));
+        }
+        if let Some(alias) = &self.alias {
+            validate_alias(alias)?;
+        }
         Ok(())
     }
 }
@@ -155,12 +211,56 @@ mod tests {
         assert!(validate_alias("line\nbreak").is_err());
 
         let handle = WindowHandle::new(0x10).expect("handle");
-        let record =
-            TabAliasRecord::new(handle, 1, location(r"C:\Windows"), "System").expect("record");
-        let snapshot = AliasSnapshot::new(vec![record]).expect("snapshot");
+        let record = TabAliasRecord::new(
+            handle,
+            1,
+            location(r"C:\Windows"),
+            Some("System"),
+            Some(TabColor::Blue),
+        )
+        .expect("record");
+        let color_only = TabAliasRecord::new(
+            handle,
+            2,
+            location(r"C:\Users"),
+            None,
+            Some(TabColor::Green),
+        )
+        .expect("color-only record");
+        let snapshot = AliasSnapshot::new(vec![record, color_only]).expect("snapshot");
         let json = serde_json::to_string_pretty(&snapshot).expect("serialize");
         let back: AliasSnapshot = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(snapshot, back);
+        assert!(TabAliasRecord::new(handle, 3, location(r"C:\"), None, None).is_err());
+    }
+
+    #[test]
+    fn loads_schema_v1_alias_records() {
+        let json = r#"{
+            "schema": 1,
+            "aliases": [{
+                "window": 4096,
+                "index": 0,
+                "location": { "kind": "path", "value": "C:\\Windows" },
+                "alias": "System"
+            }]
+        }"#;
+        let snapshot: AliasSnapshot = serde_json::from_str(json).expect("v1 snapshot");
+        snapshot.validate().expect("v1 stays valid");
+        assert_eq!(snapshot.aliases[0].alias.as_deref(), Some("System"));
+        assert_eq!(snapshot.aliases[0].color, None);
+    }
+
+    #[test]
+    fn cycles_tab_colors_and_wraps_to_none() {
+        let mut current = None;
+        let mut seen = Vec::new();
+        for _ in 0..TabColor::ALL.len() {
+            current = TabColor::after(current);
+            seen.push(current.expect("color"));
+        }
+        assert_eq!(seen, TabColor::ALL);
+        assert_eq!(TabColor::after(current), None);
     }
 
     #[test]
