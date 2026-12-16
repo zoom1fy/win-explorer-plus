@@ -62,7 +62,8 @@ mod tests {
             WindowHandle::new(0x20).expect("handle"),
             1,
             Location::parse(r"C:\Windows").expect("location"),
-            "System",
+            Some("System"),
+            Some(wxp_core::TabColor::Blue),
         )
         .expect("record");
         AliasSnapshot::new(vec![record]).expect("snapshot")
@@ -105,7 +106,7 @@ mod tests {
         ));
 
         let mut invalid = snapshot();
-        invalid.aliases[0].alias = "  ".to_owned();
+        invalid.aliases[0].alias = Some("  ".to_owned());
         store.save(&invalid).expect_err("empty alias must not save");
     }
 }
