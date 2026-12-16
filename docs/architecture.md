@@ -213,7 +213,7 @@ pub fn reconcile(old: &[TabSnapshot], new: &[TabSnapshot]) -> Vec<Option<usize>>
 pub fn reconcile_locations(old: &[Location], new: &[Location]) -> Vec<Option<usize>>;
 ```
 
-Функции чистые (`wxp-core::domain::alias`), сравнивают локации через `Location::same_target` (пути без учёта регистра) и покрыты тестами. Сейчас `reconcile_locations` используется в `tab_index.rs` для переноса live-алиасов при вставке/удалении/переупорядочивании вкладок; вставшая на место вкладка сохраняет алиас при навигации (если размер полосы не изменился и слот не сопоставлен с другой позицией). Persisted-формат — `AliasSnapshot { schema, aliases: [TabAliasRecord { window, index, location, alias }] }` (`aliases.json`).
+Функции чистые (`wxp-core::domain::alias`), сравнивают локации через `Location::same_target` (пути без учёта регистра) и покрыты тестами. Сейчас `reconcile_locations` используется в `tab_index.rs` для переноса live-алиасов при вставке/удалении/переупорядочивании вкладок; вставшая на место вкладка сохраняет алиас при навигации (если размер полосы не изменился и слот не сопоставлен с другой позицией). Persisted-формат — schema 2: `AliasSnapshot { schema, aliases: [TabAliasRecord { window, index, location, alias, color }] }` (`aliases.json`); `TabColor` — 8 вариантов; schema 1 читается со старым набором полей.
 
 ---
 
@@ -418,7 +418,8 @@ UIA нельзя вызывать с UI-потока: один медленны�
 | Список вкладок, порядок | `IShellWindows` (элементы с одним `HWND`) | 2–20 мс, канонические пути |
 | Путь вкладки | `Document.Folder.Self.Path` | работает и для `::{CLSID}` |
 | Активная вкладка | UIA `SelectionItemPattern.IsSelected` | других способов нет |
-| Прямоугольники вкладок | UIA `BoundingRectangle` | для оверлея и порядка |
+| Прямоугольники вкладок | UIA `BoundingRectangle` (`tab_bounds`) | для hover-тултипа |
+| Геометрия полосы вкладок | UIA `TabView` frame (`tab_view_rect`) | оверлей; сетка вкладок и «+» считаются адаптивно в desktop |
 | Создать вкладку | UIA `AddButton.Invoke()` | публичный путь |
 | Перейти | `IWebBrowser2::Navigate2` | не зависит от фокуса и раскладки |
 | Закрыть | UIA `CloseButton` этой вкладки | закрывает именно её |
@@ -534,8 +535,10 @@ crates/desktop/src/
 ├─ palette.rs         // окно палитры: Win32 + Direct2D/DirectWrite, DWM backdrop,
 │                     // рендер, ввод, раскладка, темы, inline-редактор алиаса (F2)
 ├─ alias_tooltip.rs   // отдельный поток + no-activate popup: hover-тултип алиаса
-├─ tab_index.rs       // общий кэш вкладок, live-алиасы (LCS reconcile), фильтрация,
+├─ tab_index.rs       // общий кэш вкладок, live-алиасы/цвета (LCS reconcile), фильтрация,
 │                     // команды `>`
+├─ tab_overlay.rs     // отдельный поток + owned no-activate Direct2D-оверлей полосы вкладок
+├─ tab_colors.rs      // RGB-палитра 8 цветов вкладок и дефолтный цвет папки
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
 ├─ settings_window.rs // простое Win32-окно настроек (чекбоксы autostart/autosave, OK/Cancel)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
@@ -571,32 +574,75 @@ crates/desktop/src/
   алиаса выбранной вкладки в строке поиска (Enter сохраняет, Esc отменяет, пустое
   значение снимает алиас); во время редактирования фоновые refresh не перестраивают
   список, а Enter/Ctrl+Del/Ctrl+S игнорируются.
-* Кэш вкладок (`TabIndex = Arc<Mutex<TabCache>>`, `TabCache { tabs, pending_aliases }`)
-  заполняется в `monitor.rs`: `refresh_index` читает `windows()`/`tabs()` через
-  `ExplorerClient` (`IShellWindows`) и `active_tab` (UIA). При открытии палитра сразу
-  показывает кэш и запускает фоновое обновление; пока окно открыто, monitor обновляет
-  кэш каждый poll и шлёт `WM_APP_PALETTE_REFRESH`; закрытая палитра не тратит UIA на
-  лишний скан. `merge_aliases` переносит алиасы по LCS (`reconcile_locations`) и
-  применяет записи `pending_aliases`, загруженные из `aliases.json` при старте,
-  сопоставляя их по `(window, location)`; неотработанные записи окон, которых сейчас
-  нет, остаются в очереди. Набор live-алиасов сохраняется атомарно при `F2`-правке,
-  закрытии вкладки из палитры и скрытии палитры.
+* Кэш вкладок (`TabIndex = Arc<Mutex<TabCache>>`, `TabCache { tabs, pending_aliases, revision }`)
+  заполняется в `monitor.rs`: `refresh_index` вызывает `tab_index_entries()` одним
+  заданием воркера (один проход `IShellWindows` + один UIA-запрос `active_tab` на
+  окно). При открытии палитра сразу показывает кэш и запускает фоновое обновление;
+  пока палитра открыта или жив поток оверлея, monitor обновляет кэш каждый poll и при
+  открытой палитре шлёт `WM_APP_PALETTE_REFRESH`. `revision` растёт только при
+  реальном изменении состава/заголовков/активности/меток. `merge_aliases` переносит
+  алиасы и цвета по LCS (`reconcile_locations`) и применяет записи
+  `pending_aliases`, загруженные из `aliases.json` при старте, сопоставляя их по
+  `(window, location)`; неотработанные записи окон, которых сейчас нет, остаются в
+  очереди. Набор live-алиасов и цветов сохраняется атомарно при `F2`/`F3`, закрытии
+  вкладки и скрытии палитры.
+* **Оверлей-полоса вкладок** (`tab_overlay.rs`, `tab_colors.rs`): отдельный поток
+  `wxp-tab-overlay` создаёт на каждое видимое окно Explorer borderless popup
+  `WxpTabOverlay` (`WS_POPUP | WS_THICKFRAME`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`,
+  `WM_NCHITTEST=HTCLIENT`, `WM_MOUSEACTIVATE=MA_NOACTIVATE`), назначает владельцем
+  это окно Explorer через cross-process `SetWindowLongPtrW(GWLP_HWNDPARENT)` (при
+  отказе — Z-order fallback) и включает DWM `DWMSBT_TABBEDWINDOW`, тёмную/светлую
+  тему, `DWMWCP_DONOTROUND`, без рамки. Из UIA читается только frame `TabView`
+  (`ExplorerClient::tab_view_rect`), ширина полосы = `tab_view.w - 140 DIP*scale`,
+  чтобы нативные кнопки окна оставались открытыми. Раскладка `plan_strip` чистая:
+  естественная ширина вкладки зависит от длины подписи (104–208 DIP), при нехватке
+  места вкладки сжимаются до 84 DIP с многоточием; при большем числе включается
+  компактный overflow-режим (96–132 DIP), «+» закрепляется справа, появляются
+  кнопки-шевроны ‹ ›, прокрутка работает колесом и кнопками, активная вкладка
+  автоматически подкручивается в видимую область. При обычном числе вкладок «+»
+  стоит сразу после последней. Рендер — Direct2D/DirectWrite (программный render
+  target, общие кисти с SetColor/SetOpacity): folder/close/plus/шевроны Segoe Fluent
+  Icons, алиас/заголовок, цвет папки, тинт активной вкладки, тонкие сепараторы.
+  Поток оверлея не блокируется на UIA: геометрия и действия (`activate`, `close`,
+  `open_tab`, `refresh_index`) выполняются в короткоживущих потоках и приходят
+  через `mpsc` (`OverlayEvent`). Ожидание — высокоточный waitable timer
+  (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`): 4 мс в покое, 1 мс при движении/анимации
+  (вместо системного тика 15.6 мс). Каждый тик сверяет `GetWindowRect` окна и сдвигает
+  кэш `tab_view`; при чистом движении раскладка не пересчитывается, при изменении
+  ширины — мгновенный reflow; через 70 мс стабильности (и сразу при восстановлении
+  после minimize) запрашивается свежая UIA-геометрия (fallback 5 с). Анимации
+  экспоненциальные (`tau` 45 мс для раскладки/активной вкладки, 28 мс для hover):
+  плавные границы вкладок, переезд «+», появление новой вкладки, crossfade активной
+  подсветки/крестика, hover-фон и шевроны. Клик по вкладке оптимистично меняет
+  активную в кэше (`set_active_tab`) и подсвечивает её сразу, UIA `activate` идёт в
+  фоне с откатом через `refresh_index` при ошибке; крестик/средняя кнопка → `close`,
+  «+» → `open_tab` (с приглушением на время ожидания), пустая полоса →
+  `PostMessageW(окну, WM_NCLBUTTONDOWN, HTCAPTION)`, двойной клик (`CS_DBLCLKS`) →
+  `SC_MAXIMIZE`/`SC_RESTORE`. При наведении на вкладку с алиасом или обрезанным
+  заголовком оверлей публикует в общий `OverlayHoverRegistry` (`Arc<Mutex<HashMap>>`,
+  ключ — hwnd оверлея) её полный заголовок и экранные границы; hover-тултип читает
+  этот снимок. При сворачивании/скрытии окна оверлей скрывается и очищает запись,
+  при восстановлении сразу показывается из кэша с fade-in контента (`reveal` 0→1) и
+  запрашивает свежую геометрию. Не реализовано в прототипе: правый клик/контекстное
+  меню и accessibility-слой (фаза 6); многомониторный/высокий DPI live не проверялся.
 * Hover-тултип (`alias_tooltip.rs`): отдельный поток `wxp-alias-tip` с насосом
   сообщений раз в 120 мс проверяет `GetCursorPos`/`WindowFromPoint` (дешёвые Win32
-  вызовы); если курсор неподвижен ≥350 мс в верхней полосе (90 DIP от верха) окна
-  `CabinetWClass` и в кэше есть алиасы, поток через `ExplorerClient` делает
-  `refresh_index` (реконсиляция live-алиасов) и `tab_bounds`, находит вкладку под
-  курсором и показывает алиас в маленьком topmost no-activate popup
-  (`WxpAliasTip`, `WM_NCCALCSIZE=0`, DWM rounded corners, GDI-текст Segoe UI
-  Variable, тёмная/светлая тема). Классический `tooltips_class32` без манифеста
-  ComCtl32 v6 в этом бинаре ANSI-only (`TTM_ADDTOOLW` возвращает 0), поэтому
-  используется собственное окно. Курсор вне вкладки/палитра открыта/поток
-  останавливается — тултип скрывается.
+  вызовы). Если корень под курсором — `WxpTabOverlay`, поток берёт запись из
+  `OverlayHoverRegistry` (алиас или обрезанный заголовок) и показывает полный текст
+  без UIA-запросов; если это `CabinetWClass` вне оверлея — прежний fallback: при
+  неподвижности ≥350 мс в верхней полосе (90 DIP) и наличии алиасов делает
+  `refresh_index` и `tab_bounds` (UIA), находит вкладку и показывает алиас. Окно
+  подсказки — маленький topmost no-activate popup (`WxpAliasTip`,
+  `WM_NCCALCSIZE=0`, DWM rounded corners, GDI-текст Segoe UI Variable,
+  тёмная/светлая тема). Классический `tooltips_class32` без манифеста ComCtl32 v6 в
+  этом бинаре ANSI-only (`TTM_ADDTOOLW` возвращает 0), поэтому используется
+  собственное окно. Курсор вне вкладки/палитра открыта/поток останавливается —
+  тултип скрывается.
 * Свёрнутое окно Explorer перед UIA-действиями (`activate`/`close`) временно
   восстанавливается `SW_SHOWNOACTIVATE` в `wxp-explorer::win32`, чтобы палитра
   могла переключиться на вкладку или закрыть её, не теряя фокус.
 * Трей-иконка — стандартная `IDI_APPLICATION`; собственный значок — на следующие
-  фазы. Оверлей-полоса поверх `TabView` отложена (см. `roadmap.md`).
+  фазы. Ограничения оверлей-прототипа перечислены выше и в `roadmap.md` (5.4).
 
 ---
 

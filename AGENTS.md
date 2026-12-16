@@ -28,7 +28,7 @@ crates/logging    shared tracing init         (file + stderr)
 crates/store      JSON persistence            (implements PresetStore/SessionStore, aliases.json)
 crates/explorer   COM + UI Automation + Win32 (implements Explorer)
 crates/cli        `wxp` binary, composition root
-crates/desktop    `wxp-desktop` tray app, palette, alias tooltip
+crates/desktop    `wxp-desktop` tray app, palette, alias tooltip, tab-strip overlay
 ```
 
 Dependencies point only inwards: adapters → core. Never import an adapter from
@@ -53,13 +53,16 @@ Phase 0 (foundation), phase 1 (sessions), phase 2 (presets, aliases, history),
 phase 3 (`wxp-desktop`: tray, autostart, autosave, settings, post-reboot restore
 prompt, shared `wxp-logging`), phase 4 (native Win32 + Direct2D/DirectWrite
 command palette, global `Ctrl+Shift+E` hotkey, shared tab cache, `>` command
-mode) and phase 5 (live tab aliases in the palette, `aliases.json`, LCS
-reconciliation, native hover tooltip) are complete.
-The overlay strip (5.3-5.4) is deliberately deferred per the roadmap fallback;
-next: phase 6 — polish and remaining roadmap items (see `docs/roadmap.md`).
+mode) and phase 5 (live tab aliases and colors in the palette, `aliases.json`
+schema 2, LCS reconciliation, native hover tooltip, interactive tab-strip
+overlay prototype with adaptive tabs, overflow scroll and animations) are
+complete. Overlay 5.4 polish (right-click menu, accessibility, high-DPI/multi-
+monitor verification) is deferred to phase 6; next: phase 6 — polish and
+remaining roadmap items (see `docs/roadmap.md`).
 
 The desktop app is a Windows-subsystem binary (`crates/desktop`); its pure logic
 (autosave tracker, startup prompt condition, autostart command line, settings
-sanitizing, palette query filtering, alias reconciliation) is unit-tested, while
-Win32 windows (settings, palette, alias tooltip) are verified live with
-`WXP_DATA_DIR` pointing to a temporary directory.
+sanitizing, palette query filtering, alias reconciliation, overlay layout,
+hit-testing and hover info) is unit-tested, while Win32 windows (settings,
+palette, alias tooltip, tab overlay) are verified live with `WXP_DATA_DIR`
+pointing to a temporary directory.
