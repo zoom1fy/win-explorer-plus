@@ -16,6 +16,16 @@ pub struct TabBounds {
     pub bounds: PixelRect,
 }
 
+/// One tab entry for the shared desktop tab cache, read in a single worker job.
+#[derive(Clone, Debug)]
+pub struct TabIndexEntry {
+    pub window: WindowHandle,
+    pub index: u32,
+    pub title: String,
+    pub location: Location,
+    pub active: bool,
+}
+
 type Job = Box<dyn FnOnce(&mut Worker) + Send + 'static>;
 
 enum Message {
@@ -99,6 +109,18 @@ impl ExplorerClient {
                 bounds,
             })
             .collect())
+    }
+
+    /// All Explorer windows and tabs with their active flag, read with one
+    /// `IShellWindows` pass and one UIA active-tab query per window.
+    pub fn tab_index_entries(&self) -> Result<Vec<TabIndexEntry>, ExplorerError> {
+        self.call(|worker| worker.tab_index_entries())
+    }
+
+    /// Screen rectangle of the native `TabView` frame, read through UI
+    /// Automation. Used by the desktop tab overlay.
+    pub fn tab_view_rect(&self, window: WindowHandle) -> Result<PixelRect, ExplorerError> {
+        self.call(move |worker| worker.tab_view_rect(window))
     }
 
     fn call<T, F>(&self, action: F) -> Result<T, ExplorerError>

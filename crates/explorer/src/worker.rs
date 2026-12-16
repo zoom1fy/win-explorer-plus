@@ -6,6 +6,8 @@ use wxp_core::{
     WindowInfo,
 };
 
+use crate::client::TabIndexEntry;
+
 use crate::com::{self, ComGuard};
 use crate::uia::Uia;
 use crate::win32;
@@ -124,6 +126,53 @@ impl Worker {
         Ok(tabs)
     }
 
+    pub(crate) fn tab_index_entries(&mut self) -> Result<Vec<TabIndexEntry>, ExplorerError> {
+        let started = Instant::now();
+        let entries = com::shell_entries()?;
+        let mut result = Vec::new();
+        for handle in win32::enum_explorer_windows() {
+            let Some(window) = WindowHandle::new(handle) else {
+                continue;
+            };
+            let has_tabs = entries.iter().any(|entry| entry.handle == handle);
+            if !has_tabs {
+                continue;
+            }
+            let active = match self.uia.as_mut() {
+                Some(uia) => match uia.active_tab(handle) {
+                    Ok(active) => active,
+                    Err(error) => {
+                        tracing::debug!(window = %window, %error, "active tab unavailable");
+                        None
+                    }
+                },
+                None => None,
+            };
+            let mut ordinal = 0u32;
+            for entry in entries.iter().filter(|entry| entry.handle == handle) {
+                let index = ordinal;
+                ordinal = ordinal.saturating_add(1);
+                let Some(location) = entry.location.clone() else {
+                    tracing::warn!(window = %window, index, "skipping a tab with an unsupported location");
+                    continue;
+                };
+                result.push(TabIndexEntry {
+                    window,
+                    index,
+                    title: entry.name.clone(),
+                    location,
+                    active: active == Some(index as usize),
+                });
+            }
+        }
+        tracing::debug!(
+            tabs = result.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "read tab index"
+        );
+        Ok(result)
+    }
+
     pub(crate) fn tab_bounds(
         &mut self,
         window: WindowHandle,
@@ -140,6 +189,25 @@ impl Worker {
             "read tab bounds"
         );
         Ok(bounds)
+    }
+
+    pub(crate) fn tab_view_rect(
+        &mut self,
+        window: WindowHandle,
+    ) -> Result<PixelRect, ExplorerError> {
+        let started = Instant::now();
+        if !win32::is_window(window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        let rect = self.uia()?.tab_view_rect(window.get())?;
+        tracing::debug!(
+            window = %window,
+            w = rect.w,
+            h = rect.h,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "read tab view rect"
+        );
+        Ok(rect)
     }
 
     pub(crate) fn active_tab(

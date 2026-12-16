@@ -5,7 +5,7 @@ use uiautomation::core::UIElement;
 use uiautomation::patterns::{UIInvokePattern, UISelectionItemPattern, UIWindowPattern};
 use uiautomation::types::{ControlType, Handle, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
-use wxp_core::ExplorerError;
+use wxp_core::{ExplorerError, PixelRect};
 
 const TAB_VIEW_CLASS: &str = "Microsoft.UI.Xaml.Controls.TabView";
 const ADD_BUTTON_ID: &str = "AddButton";
@@ -50,30 +50,40 @@ impl Uia {
         })
     }
 
-    /// Screen rectangles of the tab items, in strip order.
+    /// Screen rectangle of the native `TabView` frame. The overlay needs only
+    /// this rect: tab widths and the "+" position are laid out by the desktop.
+    pub(crate) fn tab_view_rect(&mut self, handle: isize) -> Result<PixelRect, ExplorerError> {
+        self.with_tab_view(handle, "tab_view_rect", |_automation, tab_view| {
+            let frame = tab_view.get_bounding_rectangle().map_err(|error| {
+                ExplorerError::uia("tab_view_rect: tab view rect", error.to_string())
+            })?;
+            let rect = to_pixel_rect(frame, "tab_view_rect: tab view rect")?;
+            if rect.w < 32 || rect.h < 12 {
+                return Err(ExplorerError::Other(format!(
+                    "degenerate tab view geometry {}x{}",
+                    rect.w, rect.h
+                )));
+            }
+            Ok(rect)
+        })
+    }
+
+    /// Screen rectangles of the native tab items, in strip order.
     pub(crate) fn tab_bounds(
         &mut self,
         handle: isize,
-    ) -> Result<Vec<(u32, wxp_core::PixelRect)>, ExplorerError> {
+    ) -> Result<Vec<(u32, PixelRect)>, ExplorerError> {
         self.with_tab_view(handle, "tab_bounds", |automation, tab_view| {
             let items = tab_items(automation, tab_view, "tab_bounds")?;
-            let mut bounds = Vec::new();
+            let mut tabs = Vec::new();
             for (index, item) in items.iter().enumerate() {
-                let rect = item.get_bounding_rectangle().map_err(|error| {
-                    ExplorerError::uia("tab_bounds: bounding_rectangle", error.to_string())
-                })?;
-                let width = rect.get_right() - rect.get_left();
-                let height = rect.get_bottom() - rect.get_top();
-                if let Ok(area) = wxp_core::PixelRect::new(
-                    rect.get_left(),
-                    rect.get_top(),
-                    width.max(1),
-                    height.max(1),
-                ) {
-                    bounds.push((index as u32, area));
+                if let Ok(rect) = item.get_bounding_rectangle() {
+                    if let Ok(area) = to_pixel_rect(rect, "tab_bounds: tab item rect") {
+                        tabs.push((index as u32, area));
+                    }
                 }
             }
-            Ok(bounds)
+            Ok(tabs)
         })
     }
 
@@ -199,6 +209,19 @@ impl Uia {
             "Explorer tab view was not found in window 0x{handle:X}"
         )))
     }
+}
+
+fn to_pixel_rect(
+    rect: uiautomation::types::Rect,
+    op: &'static str,
+) -> Result<PixelRect, ExplorerError> {
+    let width = rect.get_right() - rect.get_left();
+    let height = rect.get_bottom() - rect.get_top();
+    if width <= 0 || height <= 0 {
+        return Err(ExplorerError::uia(op, "empty rectangle"));
+    }
+    PixelRect::new(rect.get_left(), rect.get_top(), width, height)
+        .map_err(|error| ExplorerError::uia(op, error.to_string()))
 }
 
 fn tab_items(
