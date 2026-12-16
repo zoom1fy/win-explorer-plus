@@ -48,6 +48,7 @@ use wxp_core::{PixelRect, WindowHandle};
 use wxp_explorer::ExplorerClient;
 
 use crate::tab_index::{TabIndex, refresh_index};
+use crate::tab_overlay::{OverlayHoverInfo, OverlayHoverRegistry};
 use crate::win;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
@@ -64,12 +65,21 @@ impl AliasTooltipHandle {
         client: Arc<ExplorerClient>,
         tab_index: TabIndex,
         palette_open: Arc<AtomicBool>,
+        overlay_hover: OverlayHoverRegistry,
     ) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
         let join = thread::Builder::new()
             .name("wxp-alias-tip".to_owned())
-            .spawn(move || run(client, &tab_index, &palette_open, &thread_shutdown))
+            .spawn(move || {
+                run(
+                    client,
+                    &tab_index,
+                    &palette_open,
+                    &overlay_hover,
+                    &thread_shutdown,
+                )
+            })
             .ok();
         Self { shutdown, join }
     }
@@ -92,9 +102,27 @@ impl Drop for AliasTooltipHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TipSource {
+    Explorer(isize),
+    Overlay(isize),
+}
+
 struct ShownTip {
-    window: WindowHandle,
+    source: TipSource,
     bounds: PixelRect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootClass {
+    Explorer,
+    Overlay,
+}
+
+struct RootWindow {
+    raw: isize,
+    class: RootClass,
+    rect: RECT,
 }
 
 /// Heap state shared with the tooltip window procedure.
@@ -414,6 +442,7 @@ fn run(
     client: Arc<ExplorerClient>,
     tab_index: &TabIndex,
     palette_open: &AtomicBool,
+    overlay_hover: &OverlayHoverRegistry,
     shutdown: &AtomicBool,
 ) {
     let mut tip = match TipWindow::create() {
@@ -472,9 +501,17 @@ fn run(
             continue;
         }
 
-        let root = explorer_root_at(point);
+        let root = root_at(point);
         if let Some(active) = &shown {
-            let same_window = matches!(root, Some((raw, _)) if raw == active.window.get());
+            let same_window = match (&active.source, &root) {
+                (TipSource::Explorer(raw), Some(root)) if root.class == RootClass::Explorer => {
+                    root.raw == *raw
+                }
+                (TipSource::Overlay(raw), Some(root)) if root.class == RootClass::Overlay => {
+                    root.raw == *raw && overlay_tooltip_at(*raw, point, overlay_hover).is_some()
+                }
+                _ => false,
+            };
             if !same_window || !contains(active.bounds, point) {
                 tip.hide();
                 shown = None;
@@ -489,7 +526,7 @@ fn run(
             continue;
         }
 
-        let Some((raw_window, rect)) = root else {
+        let Some(root) = root else {
             reset(
                 &mut last_point,
                 &mut last_window,
@@ -499,7 +536,23 @@ fn run(
             thread::sleep(POLL_INTERVAL);
             continue;
         };
-        if !top_strip(point, rect, raw_window) {
+        let overlay_info = if root.class == RootClass::Overlay {
+            match overlay_tooltip_at(root.raw, point, overlay_hover) {
+                Some(info) => Some(info),
+                None => {
+                    // Cursor is over the overlay but not over a tab that has
+                    // a tooltip (empty strip, controls, or an untruncated tab).
+                    reset(
+                        &mut last_point,
+                        &mut last_window,
+                        &mut still_since,
+                        &mut triggered,
+                    );
+                    thread::sleep(POLL_INTERVAL);
+                    continue;
+                }
+            }
+        } else if !top_strip(point, root.rect, root.raw) {
             reset(
                 &mut last_point,
                 &mut last_window,
@@ -508,18 +561,37 @@ fn run(
             );
             thread::sleep(POLL_INTERVAL);
             continue;
-        }
+        } else {
+            None
+        };
 
         let moved =
             last_point.is_none_or(|previous| previous.x != point.x || previous.y != point.y);
-        if moved || last_window != raw_window {
+        if moved || last_window != root.raw {
             last_point = Some(point);
-            last_window = raw_window;
+            last_window = root.raw;
             still_since = Some(Instant::now());
             triggered = false;
         } else if !triggered && still_since.is_some_and(|start| start.elapsed() >= HOVER_DELAY) {
             triggered = true;
-            let Some(window) = WindowHandle::new(raw_window) else {
+            if let Some(info) = overlay_info {
+                let anchor_x = info.bounds.x + info.bounds.w / 2;
+                let anchor_y = info.bounds.bottom() + 8;
+                tip.show(&info.text, anchor_x, anchor_y);
+                tracing::debug!(
+                    window = %info.window,
+                    index = info.tab_index,
+                    text = %info.text,
+                    "showing overlay tab tooltip"
+                );
+                shown = Some(ShownTip {
+                    source: TipSource::Overlay(info.overlay),
+                    bounds: info.bounds,
+                });
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+            let Some(window) = WindowHandle::new(root.raw) else {
                 continue;
             };
             let has_aliases = {
@@ -568,7 +640,7 @@ fn run(
                     "showing alias tooltip"
                 );
                 shown = Some(ShownTip {
-                    window,
+                    source: TipSource::Explorer(window.get()),
                     bounds: hit.bounds,
                 });
             }
@@ -577,6 +649,22 @@ fn run(
         thread::sleep(POLL_INTERVAL);
     }
     tip.hide();
+}
+
+fn overlay_tooltip_at(
+    overlay_raw: isize,
+    point: POINT,
+    registry: &OverlayHoverRegistry,
+) -> Option<OverlayHoverInfo> {
+    let map = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let info = map.get(&overlay_raw)?.clone();
+    if contains(info.bounds, point) {
+        Some(info)
+    } else {
+        None
+    }
 }
 
 fn reset(
@@ -591,8 +679,8 @@ fn reset(
     *triggered = false;
 }
 
-/// Top-level Explorer window under `point`, with its screen rectangle.
-fn explorer_root_at(point: POINT) -> Option<(isize, RECT)> {
+/// Top-level Explorer or overlay window under `point`, with its screen rectangle.
+fn root_at(point: POINT) -> Option<RootWindow> {
     // SAFETY: WindowFromPoint accepts any screen point and returns a weak handle.
     let hit = unsafe { WindowFromPoint(point) };
     if hit.0.is_null() {
@@ -609,16 +697,21 @@ fn explorer_root_at(point: POINT) -> Option<(isize, RECT)> {
     if length <= 0 {
         return None;
     }
-    let class = String::from_utf16_lossy(&class[..length as usize]);
-    if class != "CabinetWClass" {
-        return None;
-    }
+    let class = match String::from_utf16_lossy(&class[..length as usize]).as_str() {
+        "CabinetWClass" => RootClass::Explorer,
+        "WxpTabOverlay" => RootClass::Overlay,
+        _ => return None,
+    };
     let mut rect = RECT::default();
     // SAFETY: valid window handle and out pointer.
     if unsafe { GetWindowRect(root, &mut rect) }.is_err() {
         return None;
     }
-    Some((win::raw(root), rect))
+    Some(RootWindow {
+        raw: win::raw(root),
+        class,
+        rect,
+    })
 }
 
 /// Restricts hover lookups to the top band of the Explorer window where the

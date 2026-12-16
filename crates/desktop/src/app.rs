@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARA
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_NEXT, VK_PRIOR,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F3, VK_HOME, VK_NEXT, VK_PRIOR,
     VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 use wxp_core::{
-    AliasSnapshot, Explorer, PresetError, PresetService, PresetStore, RestorePolicy, RestoreSink,
-    RestoreWarning, SessionService, SessionSnapshot, SessionSource, SessionStore, TabSlot,
+    Explorer, PresetError, PresetService, PresetStore, RestorePolicy, RestoreSink, RestoreWarning,
+    SessionService, SessionSnapshot, SessionSource, SessionStore, TabColor, TabSlot,
     WindowSnapshot, restore_windows, validate_alias,
 };
 use wxp_explorer::ExplorerClient;
@@ -37,9 +37,10 @@ use crate::palette::Palette;
 use crate::settings_window::SettingsWindow;
 use crate::status::set_status;
 use crate::tab_index::{
-    CommandEntry, PaletteCommand, PaletteData, PaletteItem, TabCache, TabIndex, refresh_index,
-    remove_tab, set_tab_alias,
+    CommandEntry, PaletteCommand, PaletteData, PaletteItem, TabCache, TabIndex, persist_aliases,
+    refresh_index, remove_tab, set_tab_alias, set_tab_color,
 };
+use crate::tab_overlay::{OverlayHoverRegistry, TabOverlayHandle};
 use crate::tray::Tray;
 use crate::win;
 
@@ -171,9 +172,11 @@ pub struct App {
     settings_window: Option<SettingsWindow>,
     monitor: Option<MonitorHandle>,
     alias_tooltip: Option<AliasTooltipHandle>,
+    tab_overlay: Option<TabOverlayHandle>,
     palette: Option<Palette>,
     tab_index: TabIndex,
     palette_open: Arc<AtomicBool>,
+    overlay_active: Arc<AtomicBool>,
     hotkey_registered: bool,
 }
 
@@ -205,9 +208,11 @@ impl App {
             settings_window: None,
             monitor: None,
             alias_tooltip: None,
+            tab_overlay: None,
             palette: None,
             tab_index: Arc::new(Mutex::new(TabCache::default())),
             palette_open: Arc::new(AtomicBool::new(false)),
+            overlay_active: Arc::new(AtomicBool::new(false)),
             hotkey_registered: false,
         })
     }
@@ -280,12 +285,23 @@ impl App {
             status: Arc::clone(&self.status),
             tab_index: Arc::clone(&self.tab_index),
             palette_open: Arc::clone(&self.palette_open),
+            overlay_active: Arc::clone(&self.overlay_active),
             palette_hwnd,
         }));
+        let overlay_hover: OverlayHoverRegistry =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
         self.alias_tooltip = Some(AliasTooltipHandle::start(
             Arc::clone(&self.client),
             Arc::clone(&self.tab_index),
             Arc::clone(&self.palette_open),
+            Arc::clone(&overlay_hover),
+        ));
+        self.tab_overlay = Some(TabOverlayHandle::start(
+            Arc::clone(&self.client),
+            Arc::clone(&self.tab_index),
+            self.paths.clone(),
+            Arc::clone(&self.overlay_active),
+            overlay_hover,
         ));
     }
 
@@ -304,6 +320,9 @@ impl App {
             self.hotkey_registered = false;
         }
         self.hide_palette();
+        if let Some(overlay) = self.tab_overlay.take() {
+            overlay.stop();
+        }
         if let Some(tooltip) = self.alias_tooltip.take() {
             tooltip.stop();
         }
@@ -721,26 +740,9 @@ impl App {
         }
     }
 
-    /// Writes the current live aliases to `aliases.json` (skipped on failure).
+    /// Writes the current live aliases/colors to `aliases.json`.
     fn persist_aliases(&self) {
-        let records = self
-            .tab_index
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .alias_records();
-        let snapshot = match AliasSnapshot::new(records) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                tracing::warn!(%error, "live aliases are invalid; not saved");
-                return;
-            }
-        };
-        if snapshot.aliases.is_empty() && !self.paths.aliases_file().exists() {
-            return;
-        }
-        if let Err(error) = FileAliasStore::new(self.paths.clone()).save(&snapshot) {
-            tracing::warn!(%error, "failed to save live aliases");
-        }
+        persist_aliases(&self.paths, &self.tab_index);
     }
 
     pub(crate) fn toggle_palette(&mut self) {
@@ -890,6 +892,7 @@ impl App {
             CloseSelected,
             SavePreset,
             Rename,
+            CycleColor,
             Move(isize),
             First,
             Last,
@@ -914,6 +917,7 @@ impl App {
                 v if v == u32::from(VK_END.0) => KeyAction::Last,
                 v if v == u32::from(VK_BACK.0) => KeyAction::Backspace,
                 v if v == u32::from(VK_F2.0) => KeyAction::Rename,
+                v if v == u32::from(VK_F3.0) => KeyAction::CycleColor,
                 v if v == u32::from(VK_DELETE.0) && ctrl => KeyAction::CloseSelected,
                 v if v == u32::from(b'S') && ctrl => KeyAction::SavePreset,
                 _ => KeyAction::None,
@@ -931,6 +935,7 @@ impl App {
                     palette.begin_alias_edit();
                 }
             }
+            KeyAction::CycleColor => self.palette_cycle_color(),
             KeyAction::Move(delta) => {
                 if let Some(palette) = self.palette.as_mut() {
                     palette.move_selection(delta);
@@ -952,6 +957,27 @@ impl App {
                 }
             }
         }
+    }
+
+    pub(crate) fn palette_cycle_color(&mut self) {
+        let Some(PaletteItem::Tab(tab)) = self
+            .palette
+            .as_ref()
+            .and_then(|palette| palette.selected_item().cloned())
+        else {
+            return;
+        };
+        let next = TabColor::after(tab.color);
+        if set_tab_color(
+            &self.tab_index,
+            tab.window,
+            tab.tab_index,
+            &tab.location,
+            next,
+        ) {
+            self.persist_aliases();
+        }
+        self.refresh_palette_data();
     }
 
     pub(crate) fn palette_commit_alias_edit(&mut self) {

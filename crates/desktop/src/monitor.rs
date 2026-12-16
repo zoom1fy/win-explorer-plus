@@ -29,6 +29,7 @@ pub struct MonitorContext {
     pub status: Arc<Mutex<String>>,
     pub tab_index: TabIndex,
     pub palette_open: Arc<AtomicBool>,
+    pub overlay_active: Arc<AtomicBool>,
     pub palette_hwnd: isize,
 }
 
@@ -88,11 +89,14 @@ fn run(context: MonitorContext, shutdown: Arc<AtomicBool>) {
             continue;
         }
 
-        // While the palette is open, keep its tab cache fresh and let it
-        // re-render when the list changes. A closed palette refreshes on open
-        // instead, so idle CPU does not pay for an extra UIA scan per poll.
-        if context.palette_open.load(Ordering::SeqCst)
+        // Keep the shared tab cache fresh while the palette is open or the
+        // interactive tab overlay is active. A closed palette without overlay
+        // refreshes on open instead.
+        let palette_open = context.palette_open.load(Ordering::SeqCst);
+        let overlay_active = context.overlay_active.load(Ordering::SeqCst);
+        if (palette_open || overlay_active)
             && refresh_index(context.client.as_ref(), &context.tab_index).is_ok()
+            && palette_open
             && context.palette_hwnd != 0
         {
             // SAFETY: posts to our own palette window; ignored if it is gone.

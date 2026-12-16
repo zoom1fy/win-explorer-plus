@@ -58,6 +58,7 @@ use windows::core::{BOOL, PCWSTR};
 
 use crate::app::App;
 use crate::messages::WM_APP_PALETTE_REFRESH;
+use crate::tab_colors::color_rgb;
 use crate::tab_index::{PaletteData, PaletteItem, filter_items};
 use crate::win;
 use wxp_core::{Location, WindowHandle};
@@ -80,7 +81,7 @@ const CARET_BLINK_MS: u32 = 530;
 const USE_BACKDROP: bool = true;
 
 const HINT_TABS: &str =
-    "↑↓ move    Enter switch    Ctrl+Del close tab    Ctrl+S save preset    F2 alias    Esc close";
+    "↑↓ move   Enter open   Ctrl+Del close   Ctrl+S preset   F2 alias   F3 color   Esc close";
 const HINT_COMMANDS: &str = "↑↓ move    Enter run    Esc close";
 const HINT_ALIAS: &str = "Enter save alias    Esc cancel    empty clears alias";
 const PLACEHOLDER_TABS: &str = "Search tabs or type > for commands";
@@ -896,6 +897,32 @@ impl Palette {
                             &path_rect,
                             &secondary_brush,
                         );
+                        if let Some(color) = tab.color {
+                            let (red, green, blue) = color_rgb(color);
+                            // SAFETY: creates a solid color brush on our live render target.
+                            let brush = unsafe {
+                                target.CreateSolidColorBrush(
+                                    &D2D1_COLOR_F {
+                                        r: red,
+                                        g: green,
+                                        b: blue,
+                                        a: 1.0,
+                                    },
+                                    None,
+                                )?
+                            };
+                            let dot = rounded_rect(
+                                width - pad - 20.0 * scale,
+                                top + row_h / 2.0 - 4.0 * scale,
+                                width - pad - 12.0 * scale,
+                                top + row_h / 2.0 + 4.0 * scale,
+                                4.0 * scale,
+                            );
+                            // SAFETY: draws the tab color marker into our render target.
+                            unsafe {
+                                target.FillRoundedRectangle(&dot, &brush);
+                            }
+                        }
                         if tab.active {
                             let dot = rounded_rect(
                                 width - pad - 8.0 * scale,

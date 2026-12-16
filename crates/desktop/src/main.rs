@@ -31,7 +31,9 @@ mod monitor;
 mod palette;
 mod settings_window;
 mod status;
+mod tab_colors;
 mod tab_index;
+mod tab_overlay;
 mod tray;
 mod win;
 

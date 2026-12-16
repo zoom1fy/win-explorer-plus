@@ -1,16 +1,18 @@
-//! Shared tab cache, live alias reconciliation and pure query filtering for
-//! the command palette.
+//! Shared tab cache, live alias/color reconciliation and pure query filtering
+//! for the command palette and the tab overlay.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
 
 use uuid::Uuid;
 use wxp_core::{
-    Explorer, ExplorerError, Location, TabAliasRecord, WindowHandle, reconcile_locations,
+    AliasSnapshot, ExplorerError, Location, TabAliasRecord, TabColor, WindowHandle,
+    reconcile_locations,
 };
 use wxp_explorer::ExplorerClient;
+use wxp_store::{FileAliasStore, Paths};
 
-/// One tab as shown in the palette.
+/// One tab as shown in the palette and the overlay strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TabEntry {
     pub window: WindowHandle,
@@ -18,14 +20,19 @@ pub(crate) struct TabEntry {
     pub title: String,
     pub location: Location,
     pub alias: Option<String>,
+    pub color: Option<TabColor>,
     pub active: bool,
 }
 
 impl TabEntry {
-    /// Name shown as the row title: the user alias when set, otherwise the
-    /// title reported by Explorer.
+    /// Name shown in the UI: the user alias when set, otherwise the title
+    /// reported by Explorer.
     pub(crate) fn display_title(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.title)
+    }
+
+    pub(crate) fn has_label(&self) -> bool {
+        self.alias.is_some() || self.color.is_some()
     }
 }
 
@@ -59,15 +66,18 @@ pub(crate) enum PaletteItem {
     Command(CommandEntry),
 }
 
-/// Cache of Explorer tabs plus persisted aliases waiting to be re-attached
+/// Cache of Explorer tabs plus persisted labels waiting to be re-attached
 /// after an application restart.
 ///
-/// Shared between the monitor thread, refresh threads and the palette UI.
-/// The list is replaced as a whole, so the UI never observes a partial refresh.
+/// Shared between the monitor thread, overlay thread, refresh threads and the
+/// palette UI. The list is replaced as a whole, so the UI never observes a
+/// partial refresh. `revision` changes on every mutation so consumers such as
+/// the overlay can cheaply detect updates.
 #[derive(Default)]
 pub(crate) struct TabCache {
     tabs: Vec<TabEntry>,
     pending_aliases: Vec<TabAliasRecord>,
+    revision: u64,
 }
 
 impl TabCache {
@@ -75,21 +85,34 @@ impl TabCache {
         &self.tabs
     }
 
-    pub(crate) fn set_pending_aliases(&mut self, aliases: Vec<TabAliasRecord>) {
-        self.pending_aliases = aliases;
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
-    /// Aliases of the cached tabs, ready to be persisted to `aliases.json`.
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn set_pending_aliases(&mut self, aliases: Vec<TabAliasRecord>) {
+        self.pending_aliases = aliases;
+        self.touch();
+    }
+
+    /// Labels (alias and/or color) of the cached tabs, ready to be persisted
+    /// to `aliases.json`.
     pub(crate) fn alias_records(&self) -> Vec<TabAliasRecord> {
         self.tabs
             .iter()
+            .filter(|tab| tab.has_label())
             .filter_map(|tab| {
-                tab.alias.as_ref().map(|alias| TabAliasRecord {
-                    window: tab.window,
-                    index: tab.tab_index,
-                    location: tab.location.clone(),
-                    alias: alias.clone(),
-                })
+                TabAliasRecord::new(
+                    tab.window,
+                    tab.tab_index,
+                    tab.location.clone(),
+                    tab.alias.as_deref(),
+                    tab.color,
+                )
+                .ok()
             })
             .collect()
     }
@@ -98,8 +121,8 @@ impl TabCache {
 /// Shared cache handle.
 pub(crate) type TabIndex = std::sync::Arc<Mutex<TabCache>>;
 
-/// Reads all Explorer tabs into `index`, keeping live aliases attached to
-/// their tabs and re-applying persisted aliases loaded at startup.
+/// Reads all Explorer tabs into `index`, keeping live aliases/colors attached
+/// to their tabs and re-applying persisted labels loaded at startup.
 ///
 /// Windows that disappear mid-refresh are skipped; the cache is replaced only
 /// when the whole pass succeeds, so a transient failure keeps the previous list.
@@ -107,26 +130,19 @@ pub(crate) fn refresh_index(
     client: &ExplorerClient,
     index: &Mutex<TabCache>,
 ) -> Result<(), ExplorerError> {
-    let windows = client.windows()?;
-    let mut entries = Vec::new();
-    for window in &windows {
-        let tabs = match client.tabs(window.handle) {
-            Ok(tabs) => tabs,
-            Err(ExplorerError::WindowGone) => continue,
-            Err(error) => return Err(error),
-        };
-        let active = client.active_tab(window.handle).ok().flatten();
-        for tab in tabs {
-            entries.push(TabEntry {
-                window: window.handle,
-                tab_index: tab.slot.index,
-                title: tab.title,
-                location: tab.location,
-                alias: None,
-                active: active == Some(tab.slot.index as usize),
-            });
-        }
-    }
+    let mut entries: Vec<TabEntry> = client
+        .tab_index_entries()?
+        .into_iter()
+        .map(|entry| TabEntry {
+            window: entry.window,
+            tab_index: entry.index,
+            title: entry.title,
+            location: entry.location,
+            alias: None,
+            color: None,
+            active: entry.active,
+        })
+        .collect();
 
     let mut cache = index
         .lock()
@@ -134,11 +150,14 @@ pub(crate) fn refresh_index(
     let mut pending = std::mem::take(&mut cache.pending_aliases);
     merge_aliases(&cache.tabs, &mut entries, &mut pending);
     cache.pending_aliases = pending;
-    cache.tabs = entries;
+    if cache.tabs != entries {
+        cache.tabs = entries;
+        cache.touch();
+    }
     Ok(())
 }
 
-/// Applies old-cache aliases to `fresh` (one window at a time, matching tabs
+/// Applies old-cache labels to `fresh` (one window at a time, matching tabs
 /// by location LCS) and then attaches persisted `pending` records to windows
 /// that are currently present. Records of absent windows stay pending.
 fn merge_aliases(old: &[TabEntry], fresh: &mut [TabEntry], pending: &mut Vec<TabAliasRecord>) {
@@ -175,21 +194,22 @@ fn merge_aliases(old: &[TabEntry], fresh: &mut [TabEntry], pending: &mut Vec<Tab
         let mapping = reconcile_locations(&old_locations, &new_locations);
         let mapped_old: HashSet<usize> = mapping.iter().flatten().copied().collect();
         for (slot, (position, old_match)) in new_positions.iter().zip(mapping).enumerate() {
-            let alias = if let Some(old_index) = old_match {
-                old_entries[old_index].alias.clone()
+            let source = if let Some(old_index) = old_match {
+                Some(old_entries[old_index])
             } else if old_entries.len() == new_positions.len()
                 && old_entries.len() > slot
                 && !mapped_old.contains(&slot)
             {
                 // Same-size strip and the slot was not matched to another
                 // position: the tab kept its position but navigated, so its
-                // alias stays on the slot.
-                old_entries[slot].alias.clone()
+                // label stays on the slot.
+                Some(old_entries[slot])
             } else {
                 None
             };
-            if let Some(alias) = alias {
-                fresh[*position].alias = Some(alias);
+            if let Some(source) = source {
+                fresh[*position].alias = source.alias.clone();
+                fresh[*position].color = source.color;
             }
         }
     }
@@ -205,27 +225,27 @@ fn merge_aliases(old: &[TabEntry], fresh: &mut [TabEntry], pending: &mut Vec<Tab
             continue;
         }
         let exact = fresh.iter().position(|entry| {
-            entry.window == record.window
+            !entry.has_label()
+                && entry.window == record.window
                 && entry.tab_index == record.index
-                && entry.alias.is_none()
                 && entry.location.same_target(&record.location)
         });
         let position = exact.or_else(|| {
             fresh.iter().position(|entry| {
-                entry.window == record.window
-                    && entry.alias.is_none()
+                !entry.has_label()
+                    && entry.window == record.window
                     && entry.location.same_target(&record.location)
             })
         });
         if let Some(position) = position {
-            fresh[position].alias = Some(record.alias);
+            fresh[position].alias = record.alias;
+            fresh[position].color = record.color;
         }
     }
     *pending = remaining;
 }
 
-/// Sets or clears the alias of one cached tab. Returns `false` when the tab
-/// is no longer present in the cache.
+/// Sets or clears the alias of one cached tab, preserving its color.
 pub(crate) fn set_tab_alias(
     index: &Mutex<TabCache>,
     window: WindowHandle,
@@ -236,26 +256,86 @@ pub(crate) fn set_tab_alias(
     let mut cache = index
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let exact = cache.tabs.iter().position(|entry| {
+    let Some(entry) = find_entry_mut(&mut cache.tabs, window, tab_index, location) else {
+        return false;
+    };
+    if entry.alias == alias {
+        return true;
+    }
+    entry.alias = alias;
+    cache.revision = cache.revision.wrapping_add(1);
+    true
+}
+
+/// Sets or clears the color of one cached tab, preserving its alias.
+pub(crate) fn set_tab_color(
+    index: &Mutex<TabCache>,
+    window: WindowHandle,
+    tab_index: u32,
+    location: &Location,
+    color: Option<TabColor>,
+) -> bool {
+    let mut cache = index
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = find_entry_mut(&mut cache.tabs, window, tab_index, location) else {
+        return false;
+    };
+    if entry.color == color {
+        return true;
+    }
+    entry.color = color;
+    cache.revision = cache.revision.wrapping_add(1);
+    true
+}
+
+/// Optimistically marks a tab as active in the cache after a click in the
+/// overlay, before the next monitor refresh confirms it.
+pub(crate) fn set_active_tab(
+    index: &Mutex<TabCache>,
+    window: WindowHandle,
+    tab_index: u32,
+) -> bool {
+    let mut cache = index
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut changed = false;
+    for entry in &mut cache.tabs {
+        if entry.window == window {
+            let active = entry.tab_index == tab_index;
+            if entry.active != active {
+                entry.active = active;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        cache.revision = cache.revision.wrapping_add(1);
+    }
+    changed
+}
+
+fn find_entry_mut<'a>(
+    entries: &'a mut [TabEntry],
+    window: WindowHandle,
+    tab_index: u32,
+    location: &Location,
+) -> Option<&'a mut TabEntry> {
+    let exact = entries.iter().position(|entry| {
         entry.window == window
             && entry.tab_index == tab_index
             && entry.location.same_target(location)
     });
     let position = exact.or_else(|| {
-        cache
-            .tabs
+        entries
             .iter()
             .position(|entry| entry.window == window && entry.location.same_target(location))
-    });
-    let Some(position) = position else {
-        return false;
-    };
-    cache.tabs[position].alias = alias;
-    true
+    })?;
+    entries.get_mut(position)
 }
 
 /// Removes a just-closed tab from the cache and shifts the indices of later
-/// tabs in the same window, so the palette updates before the next refresh.
+/// tabs in the same window, so the palette/overlay update before the next refresh.
 pub(crate) fn remove_tab(index: &Mutex<TabCache>, window: WindowHandle, tab_index: u32) {
     let mut cache = index
         .lock()
@@ -267,6 +347,28 @@ pub(crate) fn remove_tab(index: &Mutex<TabCache>, window: WindowHandle, tab_inde
         if entry.window == window && entry.tab_index > tab_index {
             entry.tab_index -= 1;
         }
+    }
+    cache.touch();
+}
+
+/// Writes the cached live labels (aliases and colors) to `aliases.json`.
+pub(crate) fn persist_aliases(paths: &Paths, index: &Mutex<TabCache>) {
+    let records = index
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .alias_records();
+    let snapshot = match AliasSnapshot::new(records) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(%error, "live aliases are invalid; not saved");
+            return;
+        }
+    };
+    if snapshot.aliases.is_empty() && !paths.aliases_file().exists() {
+        return;
+    }
+    if let Err(error) = FileAliasStore::new(paths.clone()).save(&snapshot) {
+        tracing::warn!(%error, "failed to save live aliases");
     }
 }
 
@@ -330,6 +432,7 @@ mod tests {
             title: title.to_owned(),
             location: Location::parse(location).expect("location"),
             alias: None,
+            color: None,
             active: index == 0,
         }
     }
@@ -339,12 +442,24 @@ mod tests {
         entry
     }
 
-    fn record(window: WindowHandle, index: u32, location: &str, alias: &str) -> TabAliasRecord {
+    fn colored(mut entry: TabEntry, color: TabColor) -> TabEntry {
+        entry.color = Some(color);
+        entry
+    }
+
+    fn record(
+        window: WindowHandle,
+        index: u32,
+        location: &str,
+        alias: Option<&str>,
+        color: Option<TabColor>,
+    ) -> TabAliasRecord {
         TabAliasRecord::new(
             window,
             index,
             Location::parse(location).expect("location"),
             alias,
+            color,
         )
         .expect("record")
     }
@@ -448,18 +563,26 @@ mod tests {
         other_tab.window = other;
         let cache = Mutex::new(TabCache {
             tabs: vec![
-                aliased(tab(0, "A", r"C:\A"), "First"),
+                colored(aliased(tab(0, "A", r"C:\A"), "First"), TabColor::Red),
                 tab(1, "B", r"C:\B"),
                 aliased(tab(2, "C", r"C:\C"), "Third"),
                 other_tab,
             ],
             pending_aliases: Vec::new(),
+            revision: 0,
         });
 
         remove_tab(&cache, window, 1);
 
         let guard = cache.lock().expect("lock");
-        let summary: Vec<(WindowHandle, u32, &str, Option<&str>)> = guard
+        type SummaryRow<'a> = (
+            WindowHandle,
+            u32,
+            &'a str,
+            Option<&'a str>,
+            Option<TabColor>,
+        );
+        let summary: Vec<SummaryRow<'_>> = guard
             .tabs
             .iter()
             .map(|entry| {
@@ -468,17 +591,19 @@ mod tests {
                     entry.tab_index,
                     entry.title.as_str(),
                     entry.alias.as_deref(),
+                    entry.color,
                 )
             })
             .collect();
         assert_eq!(
             summary,
             vec![
-                (window, 0, "A", Some("First")),
-                (window, 1, "C", Some("Third")),
-                (other, 0, "Other", None),
+                (window, 0, "A", Some("First"), Some(TabColor::Red)),
+                (window, 1, "C", Some("Third"), None),
+                (other, 0, "Other", None, None),
             ]
         );
+        assert_eq!(guard.revision(), 1);
     }
 
     #[test]
@@ -486,7 +611,10 @@ mod tests {
         let window = WindowHandle::new(0x100).expect("handle");
         let absent = WindowHandle::new(0x900).expect("handle");
         let old = vec![
-            aliased(tab(0, "Windows", r"C:\Windows"), "System"),
+            colored(
+                aliased(tab(0, "Windows", r"C:\Windows"), "System"),
+                TabColor::Blue,
+            ),
             tab(1, "Users", r"C:\Users"),
             aliased(tab(2, "Projects", r"D:\Projects"), "Code"),
         ];
@@ -496,14 +624,22 @@ mod tests {
             tab(2, "Projects", r"D:\Projects"),
         ];
         let mut pending = vec![
-            record(window, 1, r"E:\Music", "Tunes"),
-            record(absent, 0, r"D:\Other", "Later"),
+            record(
+                window,
+                1,
+                r"E:\Music",
+                Some("Tunes"),
+                Some(TabColor::Orange),
+            ),
+            record(absent, 0, r"D:\Other", Some("Later"), None),
         ];
 
         merge_aliases(&old, &mut fresh, &mut pending);
 
         assert_eq!(fresh[0].alias.as_deref(), Some("System"));
+        assert_eq!(fresh[0].color, Some(TabColor::Blue));
         assert_eq!(fresh[1].alias.as_deref(), Some("Tunes"));
+        assert_eq!(fresh[1].color, Some(TabColor::Orange));
         assert_eq!(fresh[2].alias.as_deref(), Some("Code"));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].window, absent);
@@ -512,7 +648,10 @@ mod tests {
     #[test]
     fn alias_follows_a_tab_that_navigated_in_place() {
         let old = vec![
-            aliased(tab(0, "Windows", r"C:\Windows"), "System"),
+            colored(
+                aliased(tab(0, "Windows", r"C:\Windows"), "System"),
+                TabColor::Red,
+            ),
             aliased(tab(1, "Users", r"C:\Users"), "Home"),
         ];
         let mut fresh = vec![
@@ -524,6 +663,7 @@ mod tests {
         merge_aliases(&old, &mut fresh, &mut pending);
 
         assert_eq!(fresh[0].alias.as_deref(), Some("System"));
+        assert_eq!(fresh[0].color, Some(TabColor::Red));
         assert_eq!(fresh[1].alias.as_deref(), Some("Home"));
     }
 
@@ -534,26 +674,87 @@ mod tests {
             tab(0, "Windows", r"C:\Windows"),
             tab(1, "Projects", r"C:\Users\Ivan\Projects"),
         ];
-        let mut pending = vec![record(window, 0, r"c:\users\ivan\projects", "Work")];
+        let mut pending = vec![record(
+            window,
+            0,
+            r"c:\users\ivan\projects",
+            None,
+            Some(TabColor::Teal),
+        )];
 
         merge_aliases(&[], &mut fresh, &mut pending);
 
-        assert_eq!(fresh[0].alias, None);
-        assert_eq!(fresh[1].alias.as_deref(), Some("Work"));
+        assert_eq!(fresh[0].color, None);
+        assert_eq!(fresh[1].color, Some(TabColor::Teal));
+        assert!(fresh[1].alias.is_none());
         assert!(pending.is_empty());
     }
 
     #[test]
-    fn alias_records_cover_only_cached_tabs_with_aliases() {
+    fn setting_alias_and_color_preserves_the_other_field() {
+        let window = WindowHandle::new(0x100).expect("handle");
+        let location = Location::parse(r"C:\A").expect("location");
+        let cache = Mutex::new(TabCache {
+            tabs: vec![tab(0, "A", r"C:\A")],
+            pending_aliases: Vec::new(),
+            revision: 0,
+        });
+
+        assert!(set_tab_color(
+            &cache,
+            window,
+            0,
+            &location,
+            Some(TabColor::Green)
+        ));
+        assert!(set_tab_alias(
+            &cache,
+            window,
+            0,
+            &location,
+            Some("Alpha".to_owned())
+        ));
+        {
+            let guard = cache.lock().expect("lock");
+            assert_eq!(guard.tabs[0].alias.as_deref(), Some("Alpha"));
+            assert_eq!(guard.tabs[0].color, Some(TabColor::Green));
+            assert_eq!(guard.alias_records().len(), 1);
+        }
+        assert!(set_tab_alias(&cache, window, 0, &location, None));
+        {
+            let guard = cache.lock().expect("lock");
+            assert_eq!(guard.tabs[0].alias, None);
+            assert_eq!(guard.tabs[0].color, Some(TabColor::Green));
+            assert_eq!(guard.alias_records()[0].color, Some(TabColor::Green));
+        }
+        assert!(set_tab_color(&cache, window, 0, &location, None));
+        {
+            let guard = cache.lock().expect("lock");
+            assert!(guard.alias_records().is_empty());
+            assert_eq!(guard.revision(), 4);
+        }
+    }
+
+    #[test]
+    fn alias_records_cover_only_cached_tabs_with_labels() {
         let window = WindowHandle::new(0x100).expect("handle");
         let cache = TabCache {
-            tabs: vec![aliased(tab(0, "A", r"C:\A"), "Alpha"), tab(1, "B", r"C:\B")],
+            tabs: vec![
+                aliased(tab(0, "A", r"C:\A"), "Alpha"),
+                tab(1, "B", r"C:\B"),
+                colored(tab(2, "C", r"C:\C"), TabColor::Purple),
+            ],
             pending_aliases: Vec::new(),
+            revision: 0,
         };
         let records = cache.alias_records();
-        assert_eq!(records.len(), 1);
+        assert_eq!(records.len(), 2);
         assert_eq!(records[0].window, window);
         assert_eq!(records[0].index, 0);
-        assert_eq!(records[0].alias, "Alpha");
+        assert_eq!(records[0].alias.as_deref(), Some("Alpha"));
+        assert_eq!(records[0].color, None);
+        assert_eq!(records[1].index, 2);
+        assert_eq!(records[1].alias, None);
+        assert_eq!(records[1].color, Some(TabColor::Purple));
     }
 }
