@@ -171,14 +171,15 @@ live-проверка многомониторного/высокого DPI.
 
 | Метрика | Значение | Как измерено |
 |---|---|---|
-| Размер `wxp-desktop.exe` (release) | **1.21 МБ** (1 273 856 байт) | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp-desktop.exe` (release) | **1.22 МБ** (1 276 928 байт) | `Get-Item target\release\wxp-desktop.exe` |
 | Размер `wxp.exe` (release) | 1.28 МБ (1 346 048 байт) | не изменился |
-| Unit-тесты | **120** (core 59, explorer 4, store 34, desktop 23) | `cargo test --workspace` |
-| Интеграционный тест (3 вкладки) | 1 passed, 8.57 с | `session_roundtrip --ignored` |
-| Память трея (idle, 1 видимое окно / 3 вкладки, оверлей видим) | **34.8–35.2 МБ working set / 14.7–15.3 МБ private**, handles 307, threads 19 | `Get-Process` через 5 с idle (release, без debug-логов) |
-| CPU idle (autosave poll 1 с + live-кэш) | **94–188 мс за 5 с** (1.9–3.8% одного ядра; зависит от фоновой нагрузки, вклад даёт воркер UIA/COM, поток оверлея ~15.6 мс) | `TotalProcessorTime` по потокам |
+| Unit-тесты | **121** (core 59, explorer 4, store 34, desktop 24) | `cargo test --workspace` |
+| Интеграционный тест (3 вкладки) | 1 passed, 10.37 с | `session_roundtrip --ignored` |
+| Память трея (idle, 1 видимое окно / 3 вкладки, оверлей видим) | **35.1 МБ working set / 14.1 МБ private**, handles 319, threads 20 | `Get-Process` через 5 с idle (release, без debug-логов) |
+| CPU idle (autosave poll 1 с + live-кэш) | **94–234 мс за 5 с** (1.9–4.7% одного ядра; зависит от фоновой нагрузки, вклад даёт воркер UIA/COM) | `TotalProcessorTime` |
 | Следование за окном | 4000 px/s: **maxLag 4 px, avg 0.97 px**; 11695 px/s: **maxLag 6 px, avg 0.85 px** | 120 шагов `SetWindowPos(SWP_ASYNCWINDOWPOS)` с шагом 1/0.5 мс, синхронный опрос `GetWindowRect` цели и оверлея |
-| Возврат после сворачивания | **111 мс** до видимой полосы в правильной позиции | `ShowWindow(SW_MINIMIZE)` → 350 мс → `SW_RESTORE`, опрос `IsWindowVisible`/`GetWindowRect` c шагом < 0.1 мс; раньше 800–960 мс |
+| Возврат после сворачивания | **18 мс** (в тот же опрос, что target normal; `ovVisAt=18`, `ovCorrectAt=18`) | `ShowWindow(SW_MINIMIZE)` → 300 мс → `SW_RESTORE`, потоковый опрос `IsWindowVisible`/`GetWindowRect` с шагом < 0.1 мс; раньше 800–960 мс |
+| Сворачивание / maximize / unmaximize | скрытие за 3 мс до `iconic` (5 мс); после maximize/unmaximize rect догоняет за ≤1–2 мс, ширина стабильна | потоковый `ShowWindow` + опрос `GetWindowRect` цели и оверлея |
 | Владелец окна | `owned=true` | `SetWindowLongPtrW(GWLP_HWNDPARENT)` + лог `created ... owned=true` |
 
 Live-проверки release-сборки (изолированная `WXP_DATA_DIR`, временные окна Explorer;
@@ -209,8 +210,16 @@ Live-проверки release-сборки (изолированная `WXP_DATA
   скрыт; наведение на вторую → 75×29 px в (309,210). Тултип берёт данные из
   `OverlayHoverRegistry` (алиас или обрезанный заголовок) без UIA-запросов; для
   вкладок с алиасом показывается алиас, на крестике подсказка подавляется;
-* **fade-in при показе/восстановлении**: контент полосы плавно проявляется
-  (`reveal` 0→1, та же экспонента 45 мс), после settle кадр совпадает с обычным;
+* **лаги сворачивания/разворачивания (исправлено)**: выяснилось, что UIA `TabView`
+  после maximize/unmaximize кратковременно отдаёт ширину из предыдущего состояния
+  (max → `w=884` при окне 1936, unmax → `w=1920` при окне 900); старый сдвиг кэша
+  складывал полосу в полоску шириной 14 px и через ~200–250 мс возвращал неверную ширину,
+  а fade-in (`reveal` 0→1) добавлял визуальную задержку после restore. Теперь
+  `StripInsets` в DIP выводят `tab_view` из `GetWindowRect` сразу, несовместимые
+  UIA-ответы отбрасываются (`discarding inconsistent view geometry`), fade-in убран,
+  idle-опрос 2 мс. Release-замер: minimize `iconicAt=5ms`, `ovHiddenAt=3ms`;
+  restore `targetNormalAt=18ms`, `ovVisAt=18ms`, `ovCorrectAt=18ms`; max/unmax
+  rect догоняет за ≤1–2 мс без прыжков ширины;
 * **полировка палитры**: цвет вкладки — квадратный swatch, активная — accent-точка,
   текст не заходит под индикаторы; при 12 вкладках справа появился скроллбар
   (thumb переезжает при прокрутке), длинный запрос показывает хвост с курсором,
@@ -230,8 +239,8 @@ Live-проверки release-сборки (изолированная `WXP_DATA
   активная подкручена в видимую область), clamp ручной прокрутки, `hit_test`
   (активный/наведённый крестик, «+», шевроны, пустая зона), `hover_info`
   (алиас, обрезанный заголовок, подавление на крестике, отсутствие для обычной
-  вкладки), пересчёт hover после прокрутки и `approach_f32` (снап и признак
-  движения);
+  вкладки), пересчёт hover после прокрутки, `StripInsets` (maximize/restore и
+  отбрасывание stale-ширины) и `approach_f32` (снап и признак движения);
 * **очистка**: временные данные, JSON-сессии и скриншоты удалены, scratch-окна
   закрыты, тестовый `wxp-desktop` завершён через `WM_CLOSE` трея, окно пользователя
   не затронуто.
