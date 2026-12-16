@@ -51,7 +51,11 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EndPaint,
+    GetDC, GetPixel, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
@@ -86,7 +90,6 @@ use crate::win;
 
 const OVERLAY_CLASS: &str = "WxpTabOverlay";
 const OVERLAY_TITLE: &str = "WinExplorer+ Tabs";
-const OVERLAY_BACKDROP: bool = true;
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MOTION_HOLD: Duration = Duration::from_millis(120);
@@ -131,6 +134,7 @@ enum OverlayEvent {
         window_raw: isize,
         request_rect: RECT,
         result: Result<PixelRect, String>,
+        titlebar_rgb: Option<(u8, u8, u8)>,
     },
     Refresh {
         overlay_hwnd: Option<isize>,
@@ -469,6 +473,7 @@ struct OverlayWindow {
     tabs: Vec<TabEntry>,
     tab_view: Option<PixelRect>,
     insets: Option<StripInsets>,
+    titlebar_rgb: Option<(u8, u8, u8)>,
     layout: Vec<TabLayout>,
     add_rect: Option<FloatRect>,
     add_target: Option<FloatRect>,
@@ -527,6 +532,7 @@ impl OverlayWindow {
             tabs: Vec::new(),
             tab_view: None,
             insets: None,
+            titlebar_rgb: None,
             layout: Vec::new(),
             add_rect: None,
             add_target: None,
@@ -1012,11 +1018,20 @@ impl OverlayWindow {
     ) -> windows::core::Result<()> {
         let scale = self.scale;
         let dark = self.dark;
-        let alpha = if OVERLAY_BACKDROP { 0.0 } else { 1.0 };
-        let background = if dark {
-            rgba(0.125, 0.125, 0.125, alpha)
-        } else {
-            rgba(0.953, 0.953, 0.953, alpha)
+        // Match the Explorer titlebar background sampled in the caption strip
+        // under the native window buttons. DWM's backdrop tint for our small
+        // owned popup can differ from the full Explorer window (accent color,
+        // wallpaper, active/inactive state), which leaves a visible seam next
+        // to the native minimise/maximise/close buttons.
+        let background = match self.titlebar_rgb {
+            Some((red, green, blue)) => rgba(
+                f32::from(red) / 255.0,
+                f32::from(green) / 255.0,
+                f32::from(blue) / 255.0,
+                1.0,
+            ),
+            None if dark => rgba(0.125, 0.125, 0.125, 1.0),
+            None => rgba(0.953, 0.953, 0.953, 1.0),
         };
         // SAFETY: BeginDraw/Clear/EndDraw are paired on our live render target.
         unsafe {
@@ -1403,6 +1418,77 @@ fn draw_scroll_button(
     draw_glyph(target, glyph, &formats.chevron, &glyph_rect, text_brush);
 }
 
+/// Samples the Explorer titlebar background just below the native caption
+/// buttons (the thin strip under minimise/maximise/close). Keeping this a
+/// solid colour avoids a visible seam between our overlay and native caption
+/// area when DWM picks a different backdrop tint for the small owned popup.
+fn sample_titlebar_color(
+    target: HWND,
+    target_rect: RECT,
+    view: PixelRect,
+    scale: f32,
+) -> Option<(u8, u8, u8)> {
+    let width = target_rect.right - target_rect.left;
+    let height = target_rect.bottom - target_rect.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let scale = scale.max(0.5);
+    let sample_y = ((view.y - target_rect.top) as f32 + view.h as f32 - 4.0 * scale).round() as i32;
+    let sample_y = sample_y.clamp(0, height - 1);
+    let xs: Vec<i32> = [18.0f32, 26.0, 34.0]
+        .into_iter()
+        .map(|offset| width - (offset * scale).round() as i32)
+        .filter(|x| *x >= 0 && *x < width)
+        .collect();
+    if xs.is_empty() {
+        return None;
+    }
+    // SAFETY: all GDI objects are created and released in this scope; the
+    // target handle is a live Explorer window during the PrintWindow call.
+    unsafe {
+        let screen = GetDC(None);
+        if screen.0.is_null() {
+            return None;
+        }
+        let memory = CreateCompatibleDC(Some(screen));
+        if memory.0.is_null() {
+            let _ = ReleaseDC(None, screen);
+            return None;
+        }
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        if bitmap.0.is_null() {
+            let _ = DeleteDC(memory);
+            let _ = ReleaseDC(None, screen);
+            return None;
+        }
+        let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+        let printed = PrintWindow(target, memory, PRINT_WINDOW_FLAGS(2)).as_bool();
+        let mut sums = (0u32, 0u32, 0u32);
+        let mut count = 0u32;
+        if printed {
+            for x in xs {
+                let color = GetPixel(memory, x, sample_y);
+                if color.0 != u32::MAX {
+                    sums.0 += color.0 & 0xFF;
+                    sums.1 += (color.0 >> 8) & 0xFF;
+                    sums.2 += (color.0 >> 16) & 0xFF;
+                    count += 1;
+                }
+            }
+        }
+        let _ = SelectObject(memory, old);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(memory);
+        let _ = ReleaseDC(None, screen);
+        Some((
+            sums.0.checked_div(count)? as u8,
+            sums.1.checked_div(count)? as u8,
+            sums.2.checked_div(count)? as u8,
+        ))
+    }
+}
+
 fn approach_f32(value: &mut f32, target: f32, factor: f32) -> bool {
     const EPSILON: f32 = 0.015;
     if (*value - target).abs() <= EPSILON {
@@ -1676,6 +1762,8 @@ impl OverlayApp {
             }
             if overlay.dark != theme_dark {
                 overlay.dark = theme_dark;
+                overlay.titlebar_rgb = None;
+                overlay.force_geometry = true;
                 apply_dwm_attributes(overlay.hwnd, theme_dark);
                 overlay.invalidate();
             }
@@ -1744,6 +1832,8 @@ impl OverlayApp {
                 let client = Arc::clone(&client_for_requests);
                 let tx = tx_for_requests.clone();
                 let window = WindowHandle::new(raw);
+                let scale = overlay.scale;
+                let sample_color = overlay.titlebar_rgb.is_none();
                 thread::spawn(move || {
                     let Some(window) = window else {
                         return;
@@ -1751,10 +1841,17 @@ impl OverlayApp {
                     let result = client
                         .tab_view_rect(window)
                         .map_err(|error| error.to_string());
+                    let titlebar_rgb = match (&result, sample_color) {
+                        (Ok(view), true) => {
+                            sample_titlebar_color(win::hwnd(raw), request_rect, *view, scale)
+                        }
+                        _ => None,
+                    };
                     let _ = tx.send(OverlayEvent::Geometry {
                         window_raw: raw,
                         request_rect,
                         result,
+                        titlebar_rgb,
                     });
                 });
             }
@@ -1781,11 +1878,18 @@ impl OverlayApp {
                 window_raw,
                 request_rect,
                 result,
+                titlebar_rgb,
             } => {
                 let Some(overlay) = self.windows.get_mut(&window_raw) else {
                     return;
                 };
                 overlay.geometry_pending = false;
+                if let Some(color) = titlebar_rgb {
+                    if overlay.titlebar_rgb != Some(color) {
+                        overlay.titlebar_rgb = Some(color);
+                        overlay.invalidate();
+                    }
+                }
                 match result {
                     Ok(view) => {
                         let request_w = request_rect.right - request_rect.left;
