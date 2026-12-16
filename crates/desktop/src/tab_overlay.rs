@@ -87,7 +87,7 @@ use crate::win;
 const OVERLAY_CLASS: &str = "WxpTabOverlay";
 const OVERLAY_TITLE: &str = "WinExplorer+ Tabs";
 const OVERLAY_BACKDROP: bool = true;
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MOTION_HOLD: Duration = Duration::from_millis(120);
 const SETTLE_DELAY: Duration = Duration::from_millis(70);
@@ -407,12 +407,68 @@ struct TabLayout {
     truncated: bool,
 }
 
+/// Offsets between the Explorer window frame and its native `TabView`, kept
+/// in DIPs so the overlay can track window moves, resizes, maximize/restore
+/// and DPI changes without waiting for a new UIA round-trip. UIA reports one
+/// of these rects for validation; while XAML catches up after a maximize it
+/// can briefly return the previous width, which must not overwrite the cache.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StripInsets {
+    left: f32,
+    right: f32,
+    top: f32,
+    height: f32,
+}
+
+impl StripInsets {
+    fn from_rects(view: PixelRect, target: RECT, scale: f32) -> Option<Self> {
+        let scale = scale.max(0.5);
+        let left = (view.x - target.left) as f32 / scale;
+        let right = (target.right - (view.x + view.w)) as f32 / scale;
+        let top = (view.y - target.top) as f32 / scale;
+        let height = view.h as f32 / scale;
+        let plausible = (0.0..=48.0).contains(&left)
+            && (0.0..=48.0).contains(&right)
+            && (0.0..=48.0).contains(&top)
+            && (16.0..=96.0).contains(&height);
+        plausible.then_some(Self {
+            left,
+            right,
+            top,
+            height,
+        })
+    }
+
+    fn apply(self, target: RECT, scale: f32) -> PixelRect {
+        let scale = scale.max(0.5);
+        let left = (self.left * scale).round() as i32;
+        let right = (self.right * scale).round() as i32;
+        let top = (self.top * scale).round() as i32;
+        let height = (self.height * scale).round().max(12.0) as i32;
+        let width = ((target.right - target.left) - left - right).max(32);
+        PixelRect {
+            x: target.left.saturating_add(left),
+            y: target.top.saturating_add(top),
+            w: width,
+            h: height,
+        }
+    }
+
+    fn consistent_with(self, other: Self) -> bool {
+        (self.left - other.left).abs() <= 2.0
+            && (self.right - other.right).abs() <= 2.0
+            && (self.top - other.top).abs() <= 2.0
+            && (self.height - other.height).abs() <= 2.0
+    }
+}
+
 struct OverlayWindow {
     hwnd: HWND,
     target: HWND,
     target_raw: isize,
     tabs: Vec<TabEntry>,
     tab_view: Option<PixelRect>,
+    insets: Option<StripInsets>,
     layout: Vec<TabLayout>,
     add_rect: Option<FloatRect>,
     add_target: Option<FloatRect>,
@@ -439,7 +495,6 @@ struct OverlayWindow {
     plus_hover: f32,
     scroll_left_hover: f32,
     scroll_right_hover: f32,
-    reveal: f32,
     last_pointer: Option<(i32, i32)>,
     tracking_mouse: bool,
     owned_by_target: bool,
@@ -471,6 +526,7 @@ impl OverlayWindow {
             target_raw: win::raw(target),
             tabs: Vec::new(),
             tab_view: None,
+            insets: None,
             layout: Vec::new(),
             add_rect: None,
             add_target: None,
@@ -497,7 +553,6 @@ impl OverlayWindow {
             plus_hover: 0.0,
             scroll_left_hover: 0.0,
             scroll_right_hover: 0.0,
-            reveal: 0.0,
             last_pointer: None,
             tracking_mouse: false,
             owned_by_target: false,
@@ -657,7 +712,6 @@ impl OverlayWindow {
         };
         changed |= approach_f32(&mut self.scroll_left_hover, left_target, hover_factor);
         changed |= approach_f32(&mut self.scroll_right_hover, right_target, hover_factor);
-        changed |= approach_f32(&mut self.reveal, 1.0, layout_factor);
         if changed {
             self.invalidate();
         }
@@ -674,6 +728,24 @@ impl OverlayWindow {
         }
         self.scroll_pos = next;
         self.rebuild_layout(now, true, false);
+    }
+
+    /// Recomputes the cached tab-view rect from the current window rect and
+    /// the stored DIP insets. Returns `true` when its width or height changed.
+    fn refresh_tab_view(&mut self) -> bool {
+        let Some(insets) = self.insets else {
+            return false;
+        };
+        if self.target_rect.right == 0 && self.target_rect.bottom == 0 {
+            return false;
+        }
+        let view = insets.apply(self.target_rect, self.scale);
+        let dimensions_changed = self
+            .tab_view
+            .map(|old| old.w != view.w || old.h != view.h)
+            .unwrap_or(true);
+        self.tab_view = Some(view);
+        dimensions_changed
     }
 
     fn clear_hover(&mut self) {
@@ -940,7 +1012,6 @@ impl OverlayWindow {
     ) -> windows::core::Result<()> {
         let scale = self.scale;
         let dark = self.dark;
-        let reveal = self.reveal.clamp(0.0, 1.0);
         let alpha = if OVERLAY_BACKDROP { 0.0 } else { 1.0 };
         let background = if dark {
             rgba(0.125, 0.125, 0.125, alpha)
@@ -1039,7 +1110,7 @@ impl OverlayWindow {
                     sep,
                     0.0,
                     separator_color,
-                    calm * separator_strength * reveal,
+                    calm * separator_strength,
                 );
             }
 
@@ -1082,7 +1153,7 @@ impl OverlayWindow {
                             },
                             6.0 * scale,
                             rgba(red, green, blue, 1.0),
-                            active * strength * reveal,
+                            active * strength,
                         );
                     } else {
                         paint_pill(
@@ -1096,7 +1167,7 @@ impl OverlayWindow {
                             },
                             6.0 * scale,
                             active_base,
-                            active * active_strength * reveal,
+                            active * active_strength,
                         );
                     }
                 }
@@ -1117,7 +1188,7 @@ impl OverlayWindow {
                         },
                         6.0 * scale,
                         hover_base,
-                        hovered * strength * reveal,
+                        hovered * strength,
                     );
                 }
 
@@ -1130,7 +1201,7 @@ impl OverlayWindow {
                     bottom: (visual.bounds.y + visual.bounds.bottom()) / 2.0 + icon_size / 2.0,
                 };
                 set_brush_color(&text_brush, rgb(folder_rgb));
-                set_brush_opacity(&text_brush, reveal);
+                set_brush_opacity(&text_brush, 1.0);
                 draw_glyph(
                     target,
                     GLYPH_FOLDER,
@@ -1157,12 +1228,12 @@ impl OverlayWindow {
                                 },
                                 4.0 * scale,
                                 close_hover_base,
-                                hovered * close_hover_strength * reveal,
+                                hovered * close_hover_strength,
                             );
                         }
                         let color = mix_color(muted_text, strong_text, close_alpha);
                         set_brush_color(&text_brush, rgba(color.0, color.1, color.2, 1.0));
-                        set_brush_opacity(&text_brush, close_alpha * reveal);
+                        set_brush_opacity(&text_brush, close_alpha);
                         let glyph_rect = D2D_RECT_F {
                             left: close.x,
                             top: close.y,
@@ -1187,7 +1258,7 @@ impl OverlayWindow {
                     let emphasis = active.max(hovered);
                     let color = mix_color(muted_text, strong_text, emphasis);
                     set_brush_color(&text_brush, rgba(color.0, color.1, color.2, 1.0));
-                    set_brush_opacity(&text_brush, reveal);
+                    set_brush_opacity(&text_brush, 1.0);
                     let title_rect = D2D_RECT_F {
                         left: title_left,
                         top: visual.bounds.y,
@@ -1227,7 +1298,6 @@ impl OverlayWindow {
                 muted_text,
                 strong_text,
                 scale,
-                reveal,
             );
         }
         if let Some(rect) = self.scroll_right {
@@ -1244,7 +1314,6 @@ impl OverlayWindow {
                 muted_text,
                 strong_text,
                 scale,
-                reveal,
             );
         }
 
@@ -1263,7 +1332,7 @@ impl OverlayWindow {
                     },
                     5.0 * scale,
                     hover_base,
-                    hover_alpha * hover_strength * 1.5 * reveal,
+                    hover_alpha * hover_strength * 1.5,
                 );
             }
             let glyph_alpha = if self.pending_add {
@@ -1275,7 +1344,7 @@ impl OverlayWindow {
             };
             let color = mix_color(muted_text, strong_text, hover_alpha.max(0.25));
             set_brush_color(&text_brush, rgba(color.0, color.1, color.2, 1.0));
-            set_brush_opacity(&text_brush, glyph_alpha * reveal);
+            set_brush_opacity(&text_brush, glyph_alpha);
             let rect = D2D_RECT_F {
                 left: add.x,
                 top: add.y,
@@ -1304,7 +1373,6 @@ fn draw_scroll_button(
     muted_text: (f32, f32, f32),
     strong_text: (f32, f32, f32),
     scale: f32,
-    reveal: f32,
 ) {
     let hover = hover.clamp(0.0, 1.0);
     if hover > 0.004 && enabled {
@@ -1319,16 +1387,13 @@ fn draw_scroll_button(
             },
             5.0 * scale,
             hover_base,
-            hover * 0.08 * reveal,
+            hover * 0.08,
         );
     }
     let emphasis = if enabled { 0.35 + hover * 0.65 } else { 0.25 };
     let color = mix_color(muted_text, strong_text, emphasis);
     set_brush_color(text_brush, rgba(color.0, color.1, color.2, 1.0));
-    set_brush_opacity(
-        text_brush,
-        (if enabled { 0.65 + hover * 0.35 } else { 0.35 }) * reveal,
-    );
+    set_brush_opacity(text_brush, if enabled { 0.65 + hover * 0.35 } else { 0.35 });
     let glyph_rect = D2D_RECT_F {
         left: rect.x,
         top: rect.y,
@@ -1591,7 +1656,6 @@ impl OverlayApp {
                 overlay.suspended = false;
                 overlay.placed = None;
                 overlay.force_geometry = true;
-                overlay.reveal = 0.0;
                 // A restore is not a drag: allow the geometry request on the
                 // first visible tick instead of waiting for the settle delay.
                 overlay.last_motion = now.checked_sub(SETTLE_DELAY).unwrap_or(now);
@@ -1606,6 +1670,7 @@ impl OverlayApp {
             if (overlay.scale - scale).abs() > 0.001 {
                 overlay.scale = scale;
                 overlay.force_geometry = true;
+                overlay.refresh_tab_view();
                 overlay.rebuild_layout(now, false, true);
                 overlay.invalidate();
             }
@@ -1633,27 +1698,24 @@ impl OverlayApp {
             }
             if overlay.target_rect.right == 0 && overlay.target_rect.bottom == 0 {
                 overlay.target_rect = rect;
+                if overlay.refresh_tab_view() {
+                    overlay.rebuild_layout(now, false, true);
+                    overlay.invalidate();
+                }
             } else if rect.left != overlay.target_rect.left
                 || rect.top != overlay.target_rect.top
                 || rect.right != overlay.target_rect.right
                 || rect.bottom != overlay.target_rect.bottom
             {
-                let dx = rect.left - overlay.target_rect.left;
-                let dy = rect.top - overlay.target_rect.top;
                 let old_w = overlay.target_rect.right - overlay.target_rect.left;
                 let old_h = overlay.target_rect.bottom - overlay.target_rect.top;
                 let dw = width - old_w;
                 let dh = height - old_h;
                 overlay.target_rect = rect;
                 overlay.last_motion = now;
-                if let Some(tab_view) = overlay.tab_view.as_mut() {
-                    tab_view.x = tab_view.x.saturating_add(dx);
-                    tab_view.y = tab_view.y.saturating_add(dy);
-                    tab_view.w = (tab_view.w.saturating_add(dw)).max(1);
-                }
-                if dw != 0 {
+                if overlay.refresh_tab_view() {
                     // Local tab layout is relative to the overlay: only a
-                    // width change needs a reflow while the window moves.
+                    // width/height change needs a reflow while the window moves.
                     overlay.rebuild_layout(now, false, false);
                     overlay.invalidate();
                 }
@@ -1725,33 +1787,80 @@ impl OverlayApp {
                 };
                 overlay.geometry_pending = false;
                 match result {
-                    Ok(mut view) => {
-                        let dx = overlay.target_rect.left - request_rect.left;
-                        let dy = overlay.target_rect.top - request_rect.top;
-                        view.x = view.x.saturating_add(dx);
-                        view.y = view.y.saturating_add(dy);
+                    Ok(view) => {
                         let request_w = request_rect.right - request_rect.left;
                         let request_h = request_rect.bottom - request_rect.top;
                         let current_w = overlay.target_rect.right - overlay.target_rect.left;
                         let current_h = overlay.target_rect.bottom - overlay.target_rect.top;
+                        if request_w != current_w || request_h != current_h {
+                            // The window was resized (for example maximized or
+                            // unmaximized) while this request was in flight.
+                            tracing::debug!(
+                                window = window_raw,
+                                request_w,
+                                request_h,
+                                current_w,
+                                current_h,
+                                view_w = view.w,
+                                view_h = view.h,
+                                "tab overlay: discarding stale view geometry"
+                            );
+                            overlay.last_geometry = now;
+                            overlay.force_geometry = false;
+                            return;
+                        }
+                        let Some(candidate) =
+                            StripInsets::from_rects(view, request_rect, overlay.scale)
+                        else {
+                            tracing::debug!(
+                                window = window_raw,
+                                view_x = view.x,
+                                view_y = view.y,
+                                view_w = view.w,
+                                view_h = view.h,
+                                "tab overlay: implausible view geometry"
+                            );
+                            overlay.last_geometry = now;
+                            overlay.force_geometry = false;
+                            return;
+                        };
+                        if let Some(existing) = overlay.insets {
+                            if !existing.consistent_with(candidate) {
+                                // XAML sometimes reports the width from the
+                                // previous maximize/restore state; the cached
+                                // DIP insets already give the right rect.
+                                tracing::debug!(
+                                    window = window_raw,
+                                    view_w = view.w,
+                                    view_h = view.h,
+                                    "tab overlay: discarding inconsistent view geometry"
+                                );
+                                overlay.last_geometry = now;
+                                overlay.force_geometry = false;
+                                return;
+                            }
+                        }
+                        overlay.insets = Some(candidate);
+                        overlay.last_geometry = now;
                         let moved_recently =
                             now.saturating_duration_since(overlay.last_motion) < SETTLE_DELAY;
-                        let size_changed = request_w != current_w || request_h != current_h;
-                        let previous = overlay.tab_view;
-                        overlay.tab_view = Some(view);
-                        overlay.last_geometry = now;
-                        overlay.force_geometry = moved_recently || size_changed;
-                        let dimensions_changed = previous
-                            .map(|old| old.w != view.w || old.h != view.h)
-                            .unwrap_or(true);
-                        if previous.is_none() {
-                            overlay.reveal = 0.0;
-                        }
+                        overlay.force_geometry = moved_recently;
+                        let dimensions_changed = overlay.refresh_tab_view();
                         if dimensions_changed {
                             overlay.rebuild_layout(now, false, true);
                             let registry = Arc::clone(&self.hover);
                             publish_overlay_hover(&registry, window_raw, overlay.hover_info());
                         }
+                        tracing::debug!(
+                            window = window_raw,
+                            request_w,
+                            request_h,
+                            insets_left = candidate.left,
+                            insets_right = candidate.right,
+                            insets_top = candidate.top,
+                            inset_height = candidate.height,
+                            "tab overlay: geometry updated"
+                        );
                         overlay.invalidate();
                     }
                     Err(error) => {
@@ -2877,6 +2986,44 @@ mod tests {
         overlay.scroll_by(SCROLL_BUTTON_STEP_DIP, now);
         assert!(overlay.update_hover_at_target(x, y));
         assert_ne!(overlay.hover_tab, Some(0));
+    }
+
+    #[test]
+    fn strip_insets_track_maximize_and_restore_without_stale_rects() {
+        let normal = RECT {
+            left: 570,
+            top: 276,
+            right: 1470,
+            bottom: 856,
+        };
+        let maximized = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1040,
+        };
+        let normal_view = rect(578, 278, 884, 38);
+        let insets = StripInsets::from_rects(normal_view, normal, 1.0).expect("normal insets");
+        assert_eq!(
+            insets,
+            StripInsets {
+                left: 8.0,
+                right: 8.0,
+                top: 2.0,
+                height: 38.0,
+            }
+        );
+        assert_eq!(insets.apply(maximized, 1.0), rect(0, -6, 1920, 38));
+        assert_eq!(insets.apply(normal, 1.0), normal_view);
+
+        // A stale width from the opposite maximize state is implausible and
+        // must not overwrite the derived rect.
+        assert!(StripInsets::from_rects(rect(0, -6, 884, 38), maximized, 1.0).is_none());
+        assert!(StripInsets::from_rects(rect(578, 278, 1920, 38), normal, 1.0).is_none());
+        // A fresh maximized rect maps back to the same insets.
+        let fresh_max =
+            StripInsets::from_rects(rect(0, -6, 1920, 38), maximized, 1.0).expect("max insets");
+        assert!(insets.consistent_with(fresh_max));
     }
 
     #[test]
