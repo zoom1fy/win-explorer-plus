@@ -606,6 +606,12 @@ crates/desktop/src/
   стоит сразу после последней. Рендер — Direct2D/DirectWrite (программный render
   target, общие кисти с SetColor/SetOpacity): folder/close/plus/шевроны Segoe Fluent
   Icons, алиас/заголовок, цвет папки, тинт активной вкладки, тонкие сепараторы.
+  Фон окна — непрозрачный цвет нативного заголовка Explorer, снятый `PrintWindow`
+  в полосе под кнопками minimize/maximize/close (`sample_titlebar_color`, DIP-точки
+  у правого края); это устраняет шов, когда DWM backdrop маленького owned-попапа
+  тонируется иначе, чем заголовок Explorer (акцент/обои/active state). Проба
+  обновляется при смене темы; окно перерисовывается в этот цвет вместо прозрачного
+  Clear.
   Поток оверлея не блокируется на UIA: геометрия и действия (`activate`, `close`,
   `open_tab`, `refresh_index`) выполняются в короткоживущих потоках и приходят
   через `mpsc` (`OverlayEvent`). Ожидание — высокоточный waitable timer
