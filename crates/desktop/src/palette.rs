@@ -59,7 +59,7 @@ use windows::core::{BOOL, PCWSTR};
 use crate::app::App;
 use crate::messages::WM_APP_PALETTE_REFRESH;
 use crate::tab_colors::color_rgb;
-use crate::tab_index::{PaletteData, PaletteItem, filter_items};
+use crate::tab_index::{PaletteData, PaletteItem, TabEntry, filter_items};
 use crate::win;
 use uuid::Uuid;
 use wxp_core::{Location, WindowHandle};
@@ -543,9 +543,17 @@ impl Palette {
         }
     }
 
-    /// Replaces data from a background refresh, keeping the query and selection.
-    pub fn set_data(&mut self, data: PaletteData) {
-        self.data = data;
+    /// Replaces only live tabs, keeping commands (session/preset menu) as-is.
+    /// Periodic refreshes use this so they do not re-read disk files.
+    pub fn set_tabs(&mut self, tabs: Vec<TabEntry>) {
+        if self.data.tabs == tabs {
+            return;
+        }
+        self.data.tabs = tabs;
+        self.refresh_filter();
+    }
+
+    fn refresh_filter(&mut self) {
         if self.edit.is_some() {
             return;
         }
@@ -1019,14 +1027,17 @@ impl Palette {
                             &title_rect,
                             &text_brush,
                         );
-                        let secondary = if tab.alias.is_some() {
-                            format!("{}  ·  {}", tab.title, tab.location.as_navigate_arg())
+                        let location_text = tab.location.as_navigate_arg();
+                        let combined;
+                        let secondary: &str = if tab.alias.is_some() {
+                            combined = format!("{}  ·  {}", tab.title, location_text);
+                            &combined
                         } else {
-                            tab.location.as_navigate_arg().into_owned()
+                            location_text.as_ref()
                         };
                         draw_text(
                             target,
-                            &secondary,
+                            secondary,
                             &formats.path,
                             &path_rect,
                             &secondary_brush,
@@ -1490,11 +1501,23 @@ fn draw_text(
     rect: &D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let buffer = utf16(text);
+    let mut stack = [0u16; 128];
+    let heap;
+    let buffer: &[u16] = if text.len() <= stack.len() {
+        let mut len = 0;
+        for (slot, unit) in stack.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+            len += 1;
+        }
+        &stack[..len]
+    } else {
+        heap = text.encode_utf16().collect::<Vec<u16>>();
+        &heap
+    };
     // SAFETY: all references are valid for the call; DrawText draws synchronously.
     unsafe {
         target.DrawText(
-            &buffer,
+            buffer,
             format,
             rect,
             brush,

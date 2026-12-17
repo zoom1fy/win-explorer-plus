@@ -697,9 +697,9 @@ fn root_at(point: POINT) -> Option<RootWindow> {
     if length <= 0 {
         return None;
     }
-    let class = match String::from_utf16_lossy(&class[..length as usize]).as_str() {
-        "CabinetWClass" => RootClass::Explorer,
-        "WxpTabOverlay" => RootClass::Overlay,
+    let class = match &class[..length as usize] {
+        raw if raw.iter().copied().eq("CabinetWClass".encode_utf16()) => RootClass::Explorer,
+        raw if raw.iter().copied().eq("WxpTabOverlay".encode_utf16()) => RootClass::Overlay,
         _ => return None,
     };
     let mut rect = RECT::default();

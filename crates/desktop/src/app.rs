@@ -978,9 +978,14 @@ impl App {
         {
             return;
         }
-        let data = self.palette_data();
+        let tabs = self
+            .tab_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries()
+            .to_vec();
         if let Some(palette) = self.palette.as_mut() {
-            palette.set_data(data);
+            palette.set_tabs(tabs);
         }
     }
 
@@ -1301,10 +1306,7 @@ impl App {
             Ok(()) => {
                 remove_tab(&self.tab_index, entry.window, entry.tab_index);
                 self.persist_aliases();
-                let data = self.palette_data();
-                if let Some(palette) = self.palette.as_mut() {
-                    palette.set_data(data);
-                }
+                self.refresh_palette_data();
                 self.spawn_index_refresh(Duration::from_millis(300));
             }
             Err(error) => {

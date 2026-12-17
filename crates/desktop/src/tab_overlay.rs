@@ -93,6 +93,7 @@ use crate::win;
 const OVERLAY_CLASS: &str = "WxpTabOverlay";
 const OVERLAY_TITLE: &str = "WinExplorer+ Tabs";
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const EMPTY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MOTION_HOLD: Duration = Duration::from_millis(120);
 const SETTLE_DELAY: Duration = Duration::from_millis(70);
@@ -474,6 +475,13 @@ struct FolderBitmaps {
     tinted: HashMap<TabColor, ID2D1Bitmap>,
 }
 
+struct OverlayBrushes {
+    text: ID2D1SolidColorBrush,
+    hover: ID2D1SolidColorBrush,
+    active: ID2D1SolidColorBrush,
+    close: ID2D1SolidColorBrush,
+}
+
 struct OverlayWindow {
     hwnd: HWND,
     target: HWND,
@@ -514,6 +522,7 @@ struct OverlayWindow {
     pending_add: bool,
     formats: Option<OverlayFormats>,
     folder_bitmaps: Option<FolderBitmaps>,
+    brushes: Option<OverlayBrushes>,
     render_target: Option<ID2D1HwndRenderTarget>,
     target_size: (u32, u32),
 }
@@ -574,6 +583,7 @@ impl OverlayWindow {
             pending_add: false,
             formats: None,
             folder_bitmaps: None,
+            brushes: None,
             render_target: None,
             target_size: (0, 0),
         }
@@ -983,10 +993,20 @@ impl OverlayWindow {
         if self.render_target.is_none() {
             self.create_target(factory)?;
             self.folder_bitmaps = None;
+            self.brushes = None;
         }
         let Some(target) = self.render_target.clone() else {
             return Ok(());
         };
+        if self.brushes.is_none() {
+            let base = rgba(1.0, 1.0, 1.0, 1.0);
+            self.brushes = Some(OverlayBrushes {
+                text: solid(&target, base)?,
+                hover: solid(&target, base)?,
+                active: solid(&target, base)?,
+                close: solid(&target, base)?,
+            });
+        }
         if let Some(icons) = folder_icons {
             if let Err(error) = self.ensure_folder_bitmaps(&target, icons) {
                 tracing::debug!(%error, "tab overlay: folder icon bitmap failed");
@@ -1006,6 +1026,8 @@ impl OverlayWindow {
                 self.target_size = (width, height);
             } else {
                 self.render_target = None;
+                self.folder_bitmaps = None;
+                self.brushes = None;
                 return Ok(());
             }
         }
@@ -1016,6 +1038,8 @@ impl OverlayWindow {
         let result = self.draw(&target, formats, width as f32, height as f32);
         if result.is_err() {
             self.render_target = None;
+            self.folder_bitmaps = None;
+            self.brushes = None;
             self.target_size = (0, 0);
             self.invalidate();
         }
@@ -1119,10 +1143,13 @@ impl OverlayWindow {
         };
         let separator_strength = if dark { 0.10 } else { 0.08 };
 
-        let text_brush = solid(target, rgba(1.0, 1.0, 1.0, 1.0))?;
-        let hover_brush = solid(target, hover_base)?;
-        let active_brush = solid(target, active_base)?;
-        let close_brush = solid(target, close_hover_base)?;
+        let Some(brushes) = self.brushes.as_ref() else {
+            return Ok(());
+        };
+        let text_brush = &brushes.text;
+        let hover_brush = &brushes.hover;
+        let active_brush = &brushes.active;
+        let close_brush = &brushes.close;
 
         // Tabs are clipped to the scrollable viewport so they never draw under
         // the pinned controls.
@@ -1166,7 +1193,7 @@ impl OverlayWindow {
                 };
                 paint_rect(
                     target,
-                    &text_brush,
+                    text_brush,
                     sep,
                     0.0,
                     separator_color,
@@ -1204,7 +1231,7 @@ impl OverlayWindow {
                         let strength = if dark { 0.26 } else { 0.20 };
                         paint_pill(
                             target,
-                            &active_brush,
+                            active_brush,
                             FloatRect {
                                 x: left,
                                 y: top,
@@ -1218,7 +1245,7 @@ impl OverlayWindow {
                     } else {
                         paint_pill(
                             target,
-                            &active_brush,
+                            active_brush,
                             FloatRect {
                                 x: left,
                                 y: top,
@@ -1239,7 +1266,7 @@ impl OverlayWindow {
                     };
                     paint_pill(
                         target,
-                        &hover_brush,
+                        hover_brush,
                         FloatRect {
                             x: left,
                             y: top,
@@ -1279,14 +1306,14 @@ impl OverlayWindow {
                         );
                     }
                 } else {
-                    set_brush_color(&text_brush, rgb(folder_rgb));
-                    set_brush_opacity(&text_brush, 1.0);
+                    set_brush_color(text_brush, rgb(folder_rgb));
+                    set_brush_opacity(text_brush, 1.0);
                     draw_glyph(
                         target,
                         GLYPH_FOLDER,
                         &formats.folder,
                         &icon_rect,
-                        &text_brush,
+                        text_brush,
                     );
                 }
 
@@ -1299,7 +1326,7 @@ impl OverlayWindow {
                         if close_hovered {
                             paint_pill(
                                 target,
-                                &close_brush,
+                                close_brush,
                                 FloatRect {
                                     x: close.x + 1.0 * scale,
                                     y: close.y + 1.0 * scale,
@@ -1312,21 +1339,15 @@ impl OverlayWindow {
                             );
                         }
                         let color = mix_color(muted_text, strong_text, close_alpha);
-                        set_brush_color(&text_brush, rgba(color.0, color.1, color.2, 1.0));
-                        set_brush_opacity(&text_brush, close_alpha);
+                        set_brush_color(text_brush, rgba(color.0, color.1, color.2, 1.0));
+                        set_brush_opacity(text_brush, close_alpha);
                         let glyph_rect = D2D_RECT_F {
                             left: close.x,
                             top: close.y,
                             right: close.right(),
                             bottom: close.bottom(),
                         };
-                        draw_glyph(
-                            target,
-                            GLYPH_CLOSE,
-                            &formats.small,
-                            &glyph_rect,
-                            &text_brush,
-                        );
+                        draw_glyph(target, GLYPH_CLOSE, &formats.small, &glyph_rect, text_brush);
                     }
                 }
 
@@ -1337,8 +1358,8 @@ impl OverlayWindow {
                 if title_right > title_left + 1.0 {
                     let emphasis = active.max(hovered);
                     let color = mix_color(muted_text, strong_text, emphasis);
-                    set_brush_color(&text_brush, rgba(color.0, color.1, color.2, 1.0));
-                    set_brush_opacity(&text_brush, 1.0);
+                    set_brush_color(text_brush, rgba(color.0, color.1, color.2, 1.0));
+                    set_brush_opacity(text_brush, 1.0);
                     let title_rect = D2D_RECT_F {
                         left: title_left,
                         top: visual.bounds.y,
@@ -1350,7 +1371,7 @@ impl OverlayWindow {
                         entry.display_title(),
                         &formats.title,
                         &title_rect,
-                        &text_brush,
+                        text_brush,
                     );
                 }
             }
@@ -1368,8 +1389,8 @@ impl OverlayWindow {
             draw_scroll_button(
                 target,
                 formats,
-                &text_brush,
-                &hover_brush,
+                text_brush,
+                hover_brush,
                 rect,
                 GLYPH_CHEVRON_LEFT,
                 self.scroll_left_hover,
@@ -1384,8 +1405,8 @@ impl OverlayWindow {
             draw_scroll_button(
                 target,
                 formats,
-                &text_brush,
-                &hover_brush,
+                text_brush,
+                hover_brush,
                 rect,
                 GLYPH_CHEVRON_RIGHT,
                 self.scroll_right_hover,
@@ -1403,7 +1424,7 @@ impl OverlayWindow {
             if hover_alpha > 0.004 {
                 paint_pill(
                     target,
-                    &hover_brush,
+                    hover_brush,
                     FloatRect {
                         x: add.x + 2.0 * scale,
                         y: add.y + 2.0 * scale,
@@ -1423,15 +1444,15 @@ impl OverlayWindow {
                 0.82
             };
             let color = mix_color(muted_text, strong_text, hover_alpha.max(0.25));
-            set_brush_color(&text_brush, rgba(color.0, color.1, color.2, 1.0));
-            set_brush_opacity(&text_brush, glyph_alpha);
+            set_brush_color(text_brush, rgba(color.0, color.1, color.2, 1.0));
+            set_brush_opacity(text_brush, glyph_alpha);
             let rect = D2D_RECT_F {
                 left: add.x,
                 top: add.y,
                 right: add.right(),
                 bottom: add.bottom(),
             };
-            draw_glyph(target, GLYPH_ADD, &formats.plus, &rect, &text_brush);
+            draw_glyph(target, GLYPH_ADD, &formats.plus, &rect, text_brush);
         }
 
         // SAFETY: pairs with BeginDraw above.
@@ -2580,6 +2601,8 @@ fn run(
         let busy = unsafe { (&mut *app_ptr).update(now) };
         let delay = if busy || had_event {
             ACTIVE_POLL_INTERVAL
+        } else if unsafe { (&*app_ptr).windows.is_empty() } {
+            EMPTY_POLL_INTERVAL
         } else {
             IDLE_POLL_INTERVAL
         };
@@ -2759,11 +2782,23 @@ fn draw_text(
     rect: &D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let buffer: Vec<u16> = text.encode_utf16().collect();
+    let mut stack = [0u16; 128];
+    let heap;
+    let buffer: &[u16] = if text.len() <= stack.len() {
+        let mut len = 0;
+        for (slot, unit) in stack.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+            len += 1;
+        }
+        &stack[..len]
+    } else {
+        heap = text.encode_utf16().collect::<Vec<u16>>();
+        &heap
+    };
     // SAFETY: all references are valid for the call; DrawText draws synchronously.
     unsafe {
         target.DrawText(
-            &buffer,
+            buffer,
             format,
             rect,
             brush,

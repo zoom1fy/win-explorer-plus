@@ -78,7 +78,7 @@ impl Location {
     /// rejects a bare `::{CLSID}` with `E_INVALIDARG`.
     pub fn as_navigate_arg(&self) -> Cow<'_, str> {
         match self {
-            Self::Path(path) => Cow::Owned(path.to_string_lossy().into_owned()),
+            Self::Path(path) => path.to_string_lossy(),
             Self::ShellItem(value) => Cow::Owned(format!("shell:{value}")),
             Self::Raw(value) if value.starts_with("::{") => Cow::Owned(format!("shell:{value}")),
             Self::Raw(value) => Cow::Borrowed(value.as_str()),

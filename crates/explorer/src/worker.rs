@@ -8,7 +8,7 @@ use wxp_core::{
 
 use crate::client::TabIndexEntry;
 
-use crate::com::{self, ComGuard};
+use crate::com::{self, ComGuard, ShellEntry};
 use crate::uia::Uia;
 use crate::win32;
 
@@ -17,6 +17,9 @@ const TAB_TIMEOUT: Duration = Duration::from_secs(4);
 const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(4);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const NAVIGATE_RETRY_INTERVAL: Duration = Duration::from_millis(80);
+/// Short-lived reuse of one `IShellWindows` pass across a snapshot/refresh
+/// cycle. Mutating actions invalidate it immediately.
+const SHELL_CACHE_TTL: Duration = Duration::from_millis(150);
 /// `HRESULT_FROM_WIN32(ERROR_BUSY)`: a freshly created tab is still loading its
 /// start page, so `Navigate2` can transiently fail with "resource in use".
 const ERROR_BUSY_HRESULT: i32 = 0x8007_00AAu32 as i32;
@@ -29,6 +32,9 @@ const NEW_WINDOW_ARGUMENT: &str = r"/n,C:\Windows";
 /// *before* `_com` calls `CoUninitialize`.
 pub(crate) struct Worker {
     uia: Option<Uia>,
+    /// Recently enumerated shell entries, reused by the consecutive
+    /// `windows()`/`tabs()`/`tab_index_entries()` calls of one monitor poll.
+    shell_entries: Option<(Instant, Vec<ShellEntry>)>,
     _com: ComGuard,
 }
 
@@ -45,7 +51,26 @@ impl Worker {
                 None
             }
         };
-        Ok(Self { uia, _com: com })
+        Ok(Self {
+            uia,
+            shell_entries: None,
+            _com: com,
+        })
+    }
+
+    fn shell_entries(&mut self) -> Result<Vec<ShellEntry>, ExplorerError> {
+        if let Some((cached_at, entries)) = &self.shell_entries {
+            if cached_at.elapsed() < SHELL_CACHE_TTL {
+                return Ok(entries.clone());
+            }
+        }
+        let entries = com::shell_entries()?;
+        self.shell_entries = Some((Instant::now(), entries.clone()));
+        Ok(entries)
+    }
+
+    fn invalidate_shell_entries(&mut self) {
+        self.shell_entries = None;
     }
 
     fn uia(&mut self) -> Result<&mut Uia, ExplorerError> {
@@ -54,7 +79,7 @@ impl Worker {
 
     pub(crate) fn windows(&mut self) -> Result<Vec<WindowInfo>, ExplorerError> {
         let started = Instant::now();
-        let entries = com::shell_entries()?;
+        let entries = self.shell_entries()?;
         let with_browsers: HashSet<isize> = entries.iter().map(|entry| entry.handle).collect();
         let mut windows = Vec::new();
 
@@ -97,7 +122,7 @@ impl Worker {
         if !win32::is_window(window.get()) {
             return Err(ExplorerError::WindowGone);
         }
-        let entries = com::shell_entries()?;
+        let entries = self.shell_entries()?;
         let mut tabs = Vec::new();
         for (index, entry) in entries
             .into_iter()
@@ -128,7 +153,7 @@ impl Worker {
 
     pub(crate) fn tab_index_entries(&mut self) -> Result<Vec<TabIndexEntry>, ExplorerError> {
         let started = Instant::now();
-        let entries = com::shell_entries()?;
+        let entries = self.shell_entries()?;
         let mut result = Vec::new();
         for handle in win32::enum_explorer_windows() {
             let Some(window) = WindowHandle::new(handle) else {
@@ -264,6 +289,7 @@ impl Worker {
                     let window = WindowHandle::new(handle).ok_or_else(|| {
                         ExplorerError::Other("Explorer returned a null window handle".to_owned())
                     })?;
+                    self.invalidate_shell_entries();
                     tracing::debug!(
                         window = %window,
                         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -297,6 +323,7 @@ impl Worker {
                     window,
                     index: before as u32,
                 };
+                self.invalidate_shell_entries();
                 tracing::debug!(
                     window = %window,
                     index = slot.index,
@@ -332,7 +359,10 @@ impl Worker {
         let started = Instant::now();
         loop {
             match com::navigate_tab(slot.window.get(), slot.index, location) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.invalidate_shell_entries();
+                    return Ok(());
+                }
                 Err(ExplorerError::Com { hresult, .. })
                     if hresult == ERROR_BUSY_HRESULT && started.elapsed() < NAVIGATE_TIMEOUT =>
                 {
@@ -369,7 +399,9 @@ impl Worker {
             win32::restore_without_activation(slot.window.get());
             std::thread::sleep(Duration::from_millis(80));
         }
-        self.uia()?.close_tab(slot.window.get(), slot.index)
+        self.uia()?.close_tab(slot.window.get(), slot.index)?;
+        self.invalidate_shell_entries();
+        Ok(())
     }
 
     pub(crate) fn set_bounds(
@@ -388,7 +420,9 @@ impl Worker {
         if !win32::is_window(window.get()) {
             return Err(ExplorerError::WindowGone);
         }
-        self.uia()?.close_window(window.get())
+        self.uia()?.close_window(window.get())?;
+        self.invalidate_shell_entries();
+        Ok(())
     }
 
     pub(crate) fn focus_window(&mut self, window: WindowHandle) -> Result<(), ExplorerError> {
