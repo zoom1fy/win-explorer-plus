@@ -171,7 +171,7 @@ live-проверка многомониторного/высокого DPI.
 
 | Метрика | Значение | Как измерено |
 |---|---|---|
-| Размер `wxp-desktop.exe` (release) | **1.22 МБ** (1 279 488 байт) | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp-desktop.exe` (release) | **1.23 МБ** (1 291 776 байт) | `Get-Item target\release\wxp-desktop.exe` |
 | Размер `wxp.exe` (release) | 1.28 МБ (1 346 048 байт) | не изменился |
 | Unit-тесты | **121** (core 59, explorer 4, store 34, desktop 24) | `cargo test --workspace` |
 | Интеграционный тест (3 вкладки) | 1 passed, 10.37 с | `session_roundtrip --ignored` |
@@ -226,6 +226,13 @@ Live-проверки release-сборки (изолированная `WXP_DATA
   `PrintWindow`-пробой в тонкой полосе под кнопками свернуть/развернуть/закрыть;
   live-проверка: фон оверлея `RGB(0,10,35)`, нативный заголовок `RGB(0,10,36)` —
   шов на границе резерва кнопок отсутствует;
+* **управление пресетами**: временный каталог с пресетами `Work` и `Home`; в палитре
+  `> rename preset: work` → inline-редактор с подсказкой «Type a new preset name» и
+  футером «Enter save name / Esc cancel»; после ввода `Office` пресет переименован
+  (`id` сохранён, `wxp preset list` показывает `Office`); `> delete preset: home` →
+  диалог «Delete preset "Home"? This cannot be undone.» → `Yes` → пресет и его файл
+  удалены, остался только `Office`. В трее каждый пресет — подменю `Restore /
+  Rename… / Delete…`, использующее те же обработчики;
 * **полировка палитры**: цвет вкладки — квадратный swatch, активная — accent-точка,
   текст не заходит под индикаторы; при 12 вкладках справа появился скроллбар
   (thumb переезжает при прокрутке), длинный запрос показывает хвост с курсором,

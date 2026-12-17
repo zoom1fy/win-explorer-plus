@@ -71,7 +71,7 @@ wxp preset alias <name|id> <tab-index> <alias|->   # алиас вкладки; 
 
 * **правый клик** по иконке — меню: «Restore last session», «Save current session»,
   «Save current as preset» (имя `Preset YYYY-MM-DD HH-MM-SS`), список пресетов
-  (клик — восстановить), «Settings…», «Exit»;
+  (подменю: «Restore», «Rename…», «Delete…»), «Settings…», «Exit»;
 * **левый клик** — окно настроек (галочки «Start with Windows (tray)» и
   «Autosave the session in the background», кнопки OK / Cancel);
 * **палитра (глобальный хоткей `Ctrl+Shift+E`)**: окно `WinExplorer+ Palette`
@@ -79,7 +79,8 @@ wxp preset alias <name|id> <tab-index> <alias|->   # алиас вкладки; 
   DPI-масштабированием. В обычном режиме вкладки всех окон Explorer ищутся по
   заголовку и пути (токены без учёта регистра); префикс `>` включает режим
   команд: «Restore last session», «Save current session», «Save current as
-  preset», «Restore preset: …», «Open settings». `Enter` — перейти к вкладке или
+  preset», «Restore preset: …», «Rename preset: …» (открывает inline-редактор
+  имени), «Delete preset: …» (с подтверждением), «Open settings». `Enter` — перейти к вкладке или
   выполнить команду, `Ctrl+Del` — закрыть выбранную вкладку, `Ctrl+S` — сохранить
   текущую сессию как пресет, `F2` — переименовать выбранную вкладку (Enter
   сохраняет алиас, Esc отменяет, пустое значение снимает алиас), `F3` —
