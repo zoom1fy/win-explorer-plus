@@ -26,6 +26,7 @@ use wxp_store::Paths;
 mod alias_tooltip;
 mod app;
 mod autostart;
+mod folder_icon;
 mod messages;
 mod monitor;
 mod palette;

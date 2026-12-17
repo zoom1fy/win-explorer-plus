@@ -31,11 +31,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -77,10 +78,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
-use wxp_core::{Explorer, PixelRect, TabSlot, WindowHandle};
+use wxp_core::{Explorer, PixelRect, TabColor, TabSlot, WindowHandle};
 use wxp_explorer::ExplorerClient;
 use wxp_store::Paths;
 
+use crate::folder_icon::{FolderIcon, FolderIcons};
 use crate::palette::system_uses_dark_theme;
 use crate::tab_colors::{DEFAULT_FOLDER_RGB, color_rgb};
 use crate::tab_index::{
@@ -466,6 +468,12 @@ impl StripInsets {
     }
 }
 
+struct FolderBitmaps {
+    scale: f32,
+    default: ID2D1Bitmap,
+    tinted: HashMap<TabColor, ID2D1Bitmap>,
+}
+
 struct OverlayWindow {
     hwnd: HWND,
     target: HWND,
@@ -505,6 +513,7 @@ struct OverlayWindow {
     owned_by_target: bool,
     pending_add: bool,
     formats: Option<OverlayFormats>,
+    folder_bitmaps: Option<FolderBitmaps>,
     render_target: Option<ID2D1HwndRenderTarget>,
     target_size: (u32, u32),
 }
@@ -564,6 +573,7 @@ impl OverlayWindow {
             owned_by_target: false,
             pending_add: false,
             formats: None,
+            folder_bitmaps: None,
             render_target: None,
             target_size: (0, 0),
         }
@@ -935,19 +945,54 @@ impl OverlayWindow {
         Some(())
     }
 
+    fn ensure_folder_bitmaps(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        icons: &FolderIcons,
+    ) -> anyhow::Result<()> {
+        if self
+            .folder_bitmaps
+            .as_ref()
+            .is_some_and(|bitmaps| (bitmaps.scale - self.scale).abs() < 0.01)
+        {
+            return Ok(());
+        }
+        let source = icons.for_scale(self.scale);
+        let default = create_icon_bitmap(target, source)?;
+        let mut tinted = HashMap::with_capacity(TabColor::ALL.len());
+        for color in TabColor::ALL {
+            let variant = source.tinted(color_rgb(color));
+            tinted.insert(color, create_icon_bitmap(target, &variant)?);
+        }
+        self.folder_bitmaps = Some(FolderBitmaps {
+            scale: self.scale,
+            default,
+            tinted,
+        });
+        Ok(())
+    }
+
     fn render(
         &mut self,
         factory: &ID2D1Factory,
         write_factory: &IDWriteFactory,
+        folder_icons: Option<&FolderIcons>,
     ) -> anyhow::Result<()> {
         let scale = self.scale;
         self.ensure_formats(write_factory, scale)?;
         if self.render_target.is_none() {
             self.create_target(factory)?;
+            self.folder_bitmaps = None;
         }
         let Some(target) = self.render_target.clone() else {
             return Ok(());
         };
+        if let Some(icons) = folder_icons {
+            if let Err(error) = self.ensure_folder_bitmaps(&target, icons) {
+                tracing::debug!(%error, "tab overlay: folder icon bitmap failed");
+                self.folder_bitmaps = None;
+            }
+        }
 
         let mut rect = RECT::default();
         // SAFETY: valid window handle and out pointer.
@@ -1215,15 +1260,35 @@ impl OverlayWindow {
                     right: icon_left + icon_size,
                     bottom: (visual.bounds.y + visual.bounds.bottom()) / 2.0 + icon_size / 2.0,
                 };
-                set_brush_color(&text_brush, rgb(folder_rgb));
-                set_brush_opacity(&text_brush, 1.0);
-                draw_glyph(
-                    target,
-                    GLYPH_FOLDER,
-                    &formats.folder,
-                    &icon_rect,
-                    &text_brush,
-                );
+                let folder_bitmap = self.folder_bitmaps.as_ref().map(|bitmaps| {
+                    entry
+                        .color
+                        .and_then(|color| bitmaps.tinted.get(&color))
+                        .unwrap_or(&bitmaps.default)
+                });
+                if let Some(bitmap) = folder_bitmap {
+                    // SAFETY: the bitmap belongs to this live render target and the
+                    // destination rect is valid for the current frame.
+                    unsafe {
+                        target.DrawBitmap(
+                            bitmap,
+                            Some(&icon_rect),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                } else {
+                    set_brush_color(&text_brush, rgb(folder_rgb));
+                    set_brush_opacity(&text_brush, 1.0);
+                    draw_glyph(
+                        target,
+                        GLYPH_FOLDER,
+                        &formats.folder,
+                        &icon_rect,
+                        &text_brush,
+                    );
+                }
 
                 let close_rect = Self::close_rect_for(visual.bounds, scale);
                 let close_alpha = active.max(hovered);
@@ -1416,6 +1481,35 @@ fn draw_scroll_button(
         bottom: rect.bottom(),
     };
     draw_glyph(target, glyph, &formats.chevron, &glyph_rect, text_brush);
+}
+
+fn create_icon_bitmap(
+    target: &ID2D1HwndRenderTarget,
+    icon: &FolderIcon,
+) -> anyhow::Result<ID2D1Bitmap> {
+    let properties = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    let size = D2D_SIZE_U {
+        width: icon.width(),
+        height: icon.height(),
+    };
+    // SAFETY: the pixel buffer is alive for the call and its pitch/size match
+    // the icon dimensions; the render target is live.
+    let bitmap = unsafe {
+        target.CreateBitmap(
+            size,
+            Some(icon.premultiplied_bgra().as_ptr().cast::<c_void>()),
+            icon.width() * 4,
+            &properties,
+        )
+    }?;
+    Ok(bitmap)
 }
 
 /// Samples the Explorer titlebar background just below the native caption
@@ -1627,6 +1721,7 @@ struct OverlayApp {
     theme_dark: bool,
     last_theme_check: Instant,
     cache_revision: u64,
+    folder_icons: Option<FolderIcons>,
 }
 
 impl OverlayApp {
@@ -2038,6 +2133,7 @@ impl OverlayApp {
     fn render(&mut self, hwnd: HWND) {
         let factory = self.factory.clone();
         let write_factory = self.write_factory.clone();
+        let folder_icons = self.folder_icons.as_ref();
         let Some(overlay) = self
             .windows
             .values_mut()
@@ -2045,7 +2141,7 @@ impl OverlayApp {
         else {
             return;
         };
-        if let Err(error) = overlay.render(&factory, &write_factory) {
+        if let Err(error) = overlay.render(&factory, &write_factory, folder_icons) {
             tracing::debug!(%error, "tab overlay: render failed");
         }
     }
@@ -2438,6 +2534,10 @@ fn run(
 
     let (events_tx, events_rx) = mpsc::channel();
     let now = Instant::now();
+    let folder_icons = FolderIcons::load();
+    if folder_icons.is_none() {
+        tracing::warn!("tab overlay: stock folder icon unavailable; using glyph fallback");
+    }
     let mut app = Box::new(OverlayApp {
         factory,
         write_factory,
@@ -2451,6 +2551,7 @@ fn run(
         theme_dark: system_uses_dark_theme(),
         last_theme_check: now,
         cache_revision: u64::MAX,
+        folder_icons,
     });
     let app_ptr: *mut OverlayApp = &mut *app;
     let timer = HiResTimer::new();
