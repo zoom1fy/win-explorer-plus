@@ -59,7 +59,7 @@ use windows::core::{BOOL, PCWSTR};
 use crate::app::App;
 use crate::messages::WM_APP_PALETTE_REFRESH;
 use crate::tab_colors::color_rgb;
-use crate::tab_index::{PaletteData, PaletteItem, TabEntry, filter_items};
+use crate::tab_index::{PaletteCommand, PaletteData, PaletteItem, TabEntry, filter_items};
 use crate::win;
 use uuid::Uuid;
 use wxp_core::{Location, WindowHandle};
@@ -81,9 +81,9 @@ const CARET_BLINK_MS: u32 = 530;
 /// backdrop (acrylic) show through; when false it paints an opaque background.
 const USE_BACKDROP: bool = true;
 
-const HINT_TABS: &str =
-    "↑↓ move   Enter open   Ctrl+Del close   Ctrl+S preset   F2 alias   F3 color   Esc close";
+const HINT_TABS: &str = "↑↓ move   Enter open   Ctrl+Del close   F2 alias   F3 color   Esc close";
 const HINT_COMMANDS: &str = "↑↓ move    Enter run    Esc close";
+const HINT_PRESETS: &str = "↑↓ move   Enter restore   F2 rename   Del delete   Esc close";
 const HINT_ALIAS: &str = "Enter save alias    Esc cancel    empty clears alias";
 const HINT_PRESET_RENAME: &str = "Enter save name    Esc cancel";
 const PLACEHOLDER_TABS: &str = "Search tabs or type > for commands";
@@ -427,6 +427,24 @@ impl Palette {
         self.scroll = edit.saved_scroll;
         self.clamp_scroll();
         self.caret_visible = true;
+        self.invalidate();
+    }
+
+    /// Leaves preset renaming and restores the previous command/preset list.
+    pub fn cancel_preset_rename(&mut self) {
+        if !self.is_editing_preset() {
+            return;
+        }
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        self.query = edit.saved_query;
+        self.items = filter_items(&self.data, &self.query);
+        self.selected = edit.saved_selected.min(self.items.len().saturating_sub(1));
+        self.scroll = edit.saved_scroll;
+        self.clamp_scroll();
+        self.caret_visible = true;
+        self.sync_size();
         self.invalidate();
     }
 
@@ -1149,10 +1167,19 @@ impl Palette {
                 &separator_brush,
             );
         }
+        let selected_preset = self.selected_item().is_some_and(|item| {
+            matches!(
+                item,
+                PaletteItem::Command(command)
+                    if matches!(command.action, PaletteCommand::RestorePreset { .. })
+            )
+        });
         let hint = if preset_rename {
             HINT_PRESET_RENAME
         } else if editing {
             HINT_ALIAS
+        } else if command_mode && selected_preset {
+            HINT_PRESETS
         } else if command_mode {
             HINT_COMMANDS
         } else {

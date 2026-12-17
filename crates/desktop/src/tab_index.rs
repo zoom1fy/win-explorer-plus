@@ -43,8 +43,6 @@ pub(crate) enum PaletteCommand {
     SaveSession,
     SavePreset,
     RestorePreset { id: Uuid, name: String },
-    RenamePreset { id: Uuid, name: String },
-    DeletePreset { id: Uuid, name: String },
     OpenSettings,
 }
 
@@ -483,22 +481,8 @@ mod tests {
                     action: PaletteCommand::SavePreset,
                 },
                 CommandEntry {
-                    label: "Restore preset: Work (5t)".to_owned(),
+                    label: "Preset: Work (5t)".to_owned(),
                     action: PaletteCommand::RestorePreset {
-                        id: Uuid::from_u128(1),
-                        name: "Work".to_owned(),
-                    },
-                },
-                CommandEntry {
-                    label: "Rename preset: Work".to_owned(),
-                    action: PaletteCommand::RenamePreset {
-                        id: Uuid::from_u128(1),
-                        name: "Work".to_owned(),
-                    },
-                },
-                CommandEntry {
-                    label: "Delete preset: Work".to_owned(),
-                    action: PaletteCommand::DeletePreset {
                         id: Uuid::from_u128(1),
                         name: "Work".to_owned(),
                     },
@@ -548,7 +532,7 @@ mod tests {
     #[test]
     fn greater_than_switches_to_command_mode() {
         let items = filter_items(&data(), ">");
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 3);
         assert!(
             items
                 .iter()
@@ -564,12 +548,13 @@ mod tests {
                 })
                 .collect()
         };
+        assert_eq!(labels("> restore"), vec!["Restore last session"]);
         assert_eq!(
-            labels("> restore"),
-            vec!["Restore last session", "Restore preset: Work (5t)"]
+            labels("> preset"),
+            vec!["Save current window as preset", "Preset: Work (5t)"]
         );
-        assert_eq!(labels("> rename"), vec!["Rename preset: Work"]);
-        assert_eq!(labels("> delete"), vec!["Delete preset: Work"]);
+        assert_eq!(labels("> work"), vec!["Preset: Work (5t)"]);
+        assert!(labels("> rename").is_empty());
 
         assert!(filter_items(&data(), "> windows").is_empty());
     }

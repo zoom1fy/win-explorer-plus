@@ -859,26 +859,8 @@ impl App {
             .unwrap_or_default();
         for meta in &presets {
             commands.push(CommandEntry {
-                label: format!("Restore preset: {} ({})", meta.name, preset_brief(meta)),
+                label: format!("Preset: {} ({})", meta.name, preset_brief(meta)),
                 action: PaletteCommand::RestorePreset {
-                    id: meta.id,
-                    name: meta.name.clone(),
-                },
-            });
-        }
-        for meta in &presets {
-            commands.push(CommandEntry {
-                label: format!("Rename preset: {}", meta.name),
-                action: PaletteCommand::RenamePreset {
-                    id: meta.id,
-                    name: meta.name.clone(),
-                },
-            });
-        }
-        for meta in &presets {
-            commands.push(CommandEntry {
-                label: format!("Delete preset: {}", meta.name),
-                action: PaletteCommand::DeletePreset {
                     id: meta.id,
                     name: meta.name.clone(),
                 },
@@ -1064,7 +1046,9 @@ impl App {
                 .is_some_and(|palette| palette.is_editing_preset());
             if vk == u32::from(VK_ESCAPE.0) {
                 if editing_preset {
-                    self.hide_palette();
+                    if let Some(palette) = self.palette.as_mut() {
+                        palette.cancel_preset_rename();
+                    }
                 } else if let Some(palette) = self.palette.as_mut() {
                     palette.cancel_alias_edit();
                 }
@@ -1090,7 +1074,7 @@ impl App {
             Hide,
             Activate,
             CloseSelected,
-            SavePreset,
+            DeletePreset,
             Rename,
             CycleColor,
             Move(isize),
@@ -1119,7 +1103,7 @@ impl App {
                 v if v == u32::from(VK_F2.0) => KeyAction::Rename,
                 v if v == u32::from(VK_F3.0) => KeyAction::CycleColor,
                 v if v == u32::from(VK_DELETE.0) && ctrl => KeyAction::CloseSelected,
-                v if v == u32::from(b'S') && ctrl => KeyAction::SavePreset,
+                v if v == u32::from(VK_DELETE.0) => KeyAction::DeletePreset,
                 _ => KeyAction::None,
             }
         };
@@ -1129,9 +1113,13 @@ impl App {
             KeyAction::Hide => self.hide_palette(),
             KeyAction::Activate => self.palette_activate_selected(),
             KeyAction::CloseSelected => self.palette_close_selected(),
-            KeyAction::SavePreset => self.palette_save_preset(),
+            KeyAction::DeletePreset => self.palette_delete_selected_preset(),
             KeyAction::Rename => {
-                if let Some(palette) = self.palette.as_mut() {
+                if let Some((id, name)) = self.selected_preset() {
+                    if let Some(palette) = self.palette.as_mut() {
+                        palette.begin_preset_rename(id, &name);
+                    }
+                } else if let Some(palette) = self.palette.as_mut() {
                     palette.begin_alias_edit();
                 }
             }
@@ -1284,18 +1272,43 @@ impl App {
                     }
                 }
             }
-            PaletteCommand::RenamePreset { id, name } => self.open_preset_rename(id, &name),
-            PaletteCommand::DeletePreset { id, name } => self.delete_preset(id, &name),
             PaletteCommand::OpenSettings => self.open_settings(),
         }
     }
 
+    fn selected_preset(&self) -> Option<(Uuid, String)> {
+        let palette = self.palette.as_ref()?;
+        match palette.selected_item()? {
+            PaletteItem::Command(command) => match &command.action {
+                PaletteCommand::RestorePreset { id, name } => Some((*id, name.clone())),
+                _ => None,
+            },
+            PaletteItem::Tab(_) => None,
+        }
+    }
+
+    pub(crate) fn palette_delete_selected_preset(&mut self) {
+        let Some((id, name)) = self.selected_preset() else {
+            return;
+        };
+        self.hide_palette();
+        self.delete_preset(id, &name);
+    }
+
     pub(crate) fn palette_close_selected(&mut self) {
-        let Some(PaletteItem::Tab(entry)) = self
+        let Some(item) = self
             .palette
             .as_ref()
             .and_then(|palette| palette.selected_item().cloned())
         else {
+            return;
+        };
+        let PaletteItem::Tab(entry) = item else {
+            let Some((id, name)) = self.selected_preset() else {
+                return;
+            };
+            self.hide_palette();
+            self.delete_preset(id, &name);
             return;
         };
         let slot = TabSlot {
@@ -1318,11 +1331,6 @@ impl App {
                 );
             }
         }
-    }
-
-    pub(crate) fn palette_save_preset(&mut self) {
-        self.hide_palette();
-        self.start_save_preset();
     }
 
     // ----- settings window -------------------------------------------------
