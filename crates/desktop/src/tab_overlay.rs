@@ -92,7 +92,7 @@ use crate::win;
 
 const OVERLAY_CLASS: &str = "WxpTabOverlay";
 const OVERLAY_TITLE: &str = "WinExplorer+ Tabs";
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const EMPTY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MOTION_HOLD: Duration = Duration::from_millis(120);
@@ -1936,12 +1936,13 @@ impl OverlayApp {
             }
 
             let stable = now.saturating_duration_since(overlay.last_motion) >= SETTLE_DELAY;
+            // Retry only until geometry is known. Once cached, explicit triggers
+            // (move/resize, DPI, theme, restore) refresh it; periodic UIA
+            // revalidation of a static overlay just wastes CPU.
             let retry_due =
                 overlay.tab_view.is_none() && overlay.last_geometry.elapsed() >= GEOMETRY_RETRY;
-            let fallback_due = overlay.last_geometry.elapsed() >= GEOMETRY_FALLBACK;
-            let needs_geometry = !overlay.geometry_pending
-                && stable
-                && (retry_due || fallback_due || overlay.force_geometry);
+            let needs_geometry =
+                !overlay.geometry_pending && stable && (retry_due || overlay.force_geometry);
             if needs_geometry {
                 overlay.geometry_pending = true;
                 let request_rect = overlay.target_rect;
@@ -2026,7 +2027,9 @@ impl OverlayApp {
                                 "tab overlay: discarding stale view geometry"
                             );
                             overlay.last_geometry = now;
-                            overlay.force_geometry = false;
+                            // The window changed size while this request was in
+                            // flight; request fresh geometry once motion settles.
+                            overlay.force_geometry = true;
                             return;
                         }
                         let Some(candidate) =

@@ -203,12 +203,107 @@ pub(crate) struct AliasEditRequest {
     pub raw_alias: String,
 }
 
+struct PaletteBrushes {
+    text: ID2D1SolidColorBrush,
+    secondary: ID2D1SolidColorBrush,
+    hint: ID2D1SolidColorBrush,
+    placeholder: ID2D1SolidColorBrush,
+    separator: ID2D1SolidColorBrush,
+    border: ID2D1SolidColorBrush,
+    selection: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    scroll_track: ID2D1SolidColorBrush,
+    scroll_thumb: ID2D1SolidColorBrush,
+    color: ID2D1SolidColorBrush,
+}
+
+impl PaletteBrushes {
+    fn new(
+        target: &ID2D1HwndRenderTarget,
+        theme: &Theme,
+        dark: bool,
+    ) -> windows::core::Result<Self> {
+        let scroll_track_color = if dark {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.08,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.07,
+            }
+        };
+        let scroll_thumb_color = if dark {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.32,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.28,
+            }
+        };
+        // SAFETY: creates solid color brushes on our live render target.
+        let (
+            text,
+            secondary,
+            hint,
+            placeholder,
+            separator,
+            border,
+            selection,
+            accent,
+            scroll_track,
+            scroll_thumb,
+            color,
+        ) = unsafe {
+            (
+                target.CreateSolidColorBrush(&theme.text, None)?,
+                target.CreateSolidColorBrush(&theme.secondary, None)?,
+                target.CreateSolidColorBrush(&theme.hint, None)?,
+                target.CreateSolidColorBrush(&theme.placeholder, None)?,
+                target.CreateSolidColorBrush(&theme.separator, None)?,
+                target.CreateSolidColorBrush(&theme.border, None)?,
+                target.CreateSolidColorBrush(&theme.selection, None)?,
+                target.CreateSolidColorBrush(&theme.accent, None)?,
+                target.CreateSolidColorBrush(&scroll_track_color, None)?,
+                target.CreateSolidColorBrush(&scroll_thumb_color, None)?,
+                target.CreateSolidColorBrush(&theme.text, None)?,
+            )
+        };
+        Ok(Self {
+            text,
+            secondary,
+            hint,
+            placeholder,
+            separator,
+            border,
+            selection,
+            accent,
+            scroll_track,
+            scroll_thumb,
+            color,
+        })
+    }
+}
+
 /// Command palette window, D2D resources and UI state.
 pub(crate) struct Palette {
     hwnd: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
     target_size: (u32, u32),
+    brushes: Option<PaletteBrushes>,
     write_factory: IDWriteFactory,
     formats: Option<Formats>,
     data: PaletteData,
@@ -291,6 +386,7 @@ impl Palette {
             factory,
             target: None,
             target_size: (0, 0),
+            brushes: None,
             write_factory,
             formats: None,
             data: PaletteData::default(),
@@ -489,6 +585,7 @@ impl Palette {
         self.items = filter_items(&self.data, &self.query);
         self.dark = system_uses_dark_theme();
         self.accent = accent_color();
+        self.brushes = None;
 
         let (work, dpi) = cursor_monitor_work_area();
         self.scale = dpi as f32 / 96.0;
@@ -754,6 +851,7 @@ impl Palette {
             .context("CreateHwndRenderTarget")?;
         self.target = Some(target);
         self.target_size = (size.width, size.height);
+        self.brushes = None;
         Ok(())
     }
 
@@ -779,6 +877,8 @@ impl Palette {
             let height = (rect.bottom - rect.top).max(1) as u32;
             if (width, height) != self.target_size {
                 let size = D2D_SIZE_U { width, height };
+                // Brushes are bound to the target; rebuild them for the resized one.
+                self.brushes = None;
                 // SAFETY: resizes the render target to the new client area.
                 if unsafe { target.Resize(&size) }.is_ok() {
                     self.target_size = (width, height);
@@ -790,96 +890,73 @@ impl Palette {
         }
 
         let theme = Theme::new(self.dark, self.accent);
+        if let Err(error) = self.ensure_brushes(&target, &theme) {
+            tracing::warn!(%error, "palette: cannot create the solid color brushes");
+            self.target = None;
+            self.target_size = (0, 0);
+            self.brushes = None;
+            self.invalidate();
+            return;
+        }
         let result = (|| -> windows::core::Result<()> {
             // SAFETY: BeginDraw/Clear/EndDraw are paired on our own render target.
             unsafe {
                 target.BeginDraw();
                 target.Clear(Some(&theme.base));
             }
-            self.draw(&target, &theme)?;
+            self.draw(&target)?;
             // SAFETY: pairs with BeginDraw above.
             unsafe { target.EndDraw(None, None) }
         })();
         if result.is_err() {
             self.target = None;
             self.target_size = (0, 0);
+            self.brushes = None;
             self.invalidate();
         }
     }
 
-    fn draw(&self, target: &ID2D1HwndRenderTarget, theme: &Theme) -> windows::core::Result<()> {
+    fn ensure_brushes(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        theme: &Theme,
+    ) -> windows::core::Result<()> {
+        if self.brushes.is_none() {
+            self.brushes = Some(PaletteBrushes::new(target, theme, self.dark)?);
+        }
+        Ok(())
+    }
+
+    fn draw(&self, target: &ID2D1HwndRenderTarget) -> windows::core::Result<()> {
         let Some(formats) = &self.formats else {
             return Ok(());
         };
+        let Some(brushes) = &self.brushes else {
+            return Ok(());
+        };
+        let PaletteBrushes {
+            text: text_brush,
+            secondary: secondary_brush,
+            hint: hint_brush,
+            placeholder: placeholder_brush,
+            separator: separator_brush,
+            border: border_brush,
+            selection: selection_brush,
+            accent: accent_brush,
+            scroll_track: scroll_track_brush,
+            scroll_thumb: scroll_thumb_brush,
+            color: color_brush,
+        } = brushes;
         let scale = self.scale;
         let m = self.metrics;
         let width = m.width as f32;
         let height = m.height as f32;
 
-        let scroll_track_color = if self.dark {
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.08,
-            }
-        } else {
-            D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.07,
-            }
-        };
-        let scroll_thumb_color = if self.dark {
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.32,
-            }
-        } else {
-            D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.28,
-            }
-        };
-        // SAFETY: creates solid color brushes on our live render target.
-        let (
-            text_brush,
-            secondary_brush,
-            hint_brush,
-            placeholder_brush,
-            separator_brush,
-            border_brush,
-            selection_brush,
-            accent_brush,
-            scroll_track_brush,
-            scroll_thumb_brush,
-            color_brush,
-        ) = unsafe {
-            (
-                target.CreateSolidColorBrush(&theme.text, None)?,
-                target.CreateSolidColorBrush(&theme.secondary, None)?,
-                target.CreateSolidColorBrush(&theme.hint, None)?,
-                target.CreateSolidColorBrush(&theme.placeholder, None)?,
-                target.CreateSolidColorBrush(&theme.separator, None)?,
-                target.CreateSolidColorBrush(&theme.border, None)?,
-                target.CreateSolidColorBrush(&theme.selection, None)?,
-                target.CreateSolidColorBrush(&theme.accent, None)?,
-                target.CreateSolidColorBrush(&scroll_track_color, None)?,
-                target.CreateSolidColorBrush(&scroll_thumb_color, None)?,
-                target.CreateSolidColorBrush(&theme.text, None)?,
-            )
-        };
-
         // Outer border (DWM draws the shadow and rounds the corners).
         let border = rounded_rect(0.5, 0.5, width - 0.5, height - 0.5, CORNER_RADIUS * scale);
         // SAFETY: all resources live during the call.
         unsafe {
-            target.DrawRoundedRectangle(&border, &border_brush, 1.0, None::<&ID2D1StrokeStyle>);
+            target.DrawRoundedRectangle(&border, border_brush, 1.0, None::<&ID2D1StrokeStyle>);
         }
 
         // Search field.
@@ -917,7 +994,7 @@ impl Palette {
                 placeholder,
                 &formats.query,
                 &query_rect,
-                &placeholder_brush,
+                placeholder_brush,
             );
         } else {
             draw_text(
@@ -925,7 +1002,7 @@ impl Palette {
                 &self.query,
                 &formats.query,
                 &query_draw_rect,
-                &text_brush,
+                text_brush,
             );
         }
         if self.caret_visible {
@@ -941,7 +1018,7 @@ impl Palette {
                         right: caret_x + 1.5 * scale,
                         bottom: caret_top + caret_height,
                     },
-                    &text_brush,
+                    text_brush,
                 );
             }
         }
@@ -956,7 +1033,7 @@ impl Palette {
                         right: width - pad,
                         bottom: search_h,
                     },
-                    &accent_brush,
+                    accent_brush,
                 );
             } else {
                 target.FillRectangle(
@@ -966,7 +1043,7 @@ impl Palette {
                         right: width,
                         bottom: search_h,
                     },
-                    &separator_brush,
+                    separator_brush,
                 );
             }
         }
@@ -993,7 +1070,7 @@ impl Palette {
                 message,
                 &formats.empty,
                 &empty_rect,
-                &placeholder_brush,
+                placeholder_brush,
             );
         } else {
             let end = (self.scroll + m.rows_visible).min(self.items.len());
@@ -1018,8 +1095,8 @@ impl Palette {
                     );
                     // SAFETY: draws selection background and accent bar.
                     unsafe {
-                        target.FillRoundedRectangle(&highlight, &selection_brush);
-                        target.FillRoundedRectangle(&bar, &accent_brush);
+                        target.FillRoundedRectangle(&highlight, selection_brush);
+                        target.FillRoundedRectangle(&bar, accent_brush);
                     }
                 }
                 match &self.items[index] {
@@ -1043,7 +1120,7 @@ impl Palette {
                             tab.display_title(),
                             &formats.title,
                             &title_rect,
-                            &text_brush,
+                            text_brush,
                         );
                         let location_text = tab.location.as_navigate_arg();
                         let combined;
@@ -1058,7 +1135,7 @@ impl Palette {
                             secondary,
                             &formats.path,
                             &path_rect,
-                            &secondary_brush,
+                            secondary_brush,
                         );
                         if let Some(color) = tab.color {
                             let (red, green, blue) = color_rgb(color);
@@ -1079,7 +1156,7 @@ impl Palette {
                             unsafe {
                                 color_brush.SetColor(&swatch_color);
                                 color_brush.SetOpacity(1.0);
-                                target.FillRoundedRectangle(&swatch, &color_brush);
+                                target.FillRoundedRectangle(&swatch, color_brush);
                             }
                         }
                         if tab.active {
@@ -1092,7 +1169,7 @@ impl Palette {
                             );
                             // SAFETY: marks the currently active tab with an accent dot.
                             unsafe {
-                                target.FillRoundedRectangle(&dot, &accent_brush);
+                                target.FillRoundedRectangle(&dot, accent_brush);
                             }
                         }
                     }
@@ -1108,7 +1185,7 @@ impl Palette {
                             &command.label,
                             &formats.title,
                             &command_rect,
-                            &text_brush,
+                            text_brush,
                         );
                     }
                 }
@@ -1148,8 +1225,8 @@ impl Palette {
             );
             // SAFETY: draws the scrollbar track and thumb into our render target.
             unsafe {
-                target.FillRoundedRectangle(&track, &scroll_track_brush);
-                target.FillRoundedRectangle(&thumb, &scroll_thumb_brush);
+                target.FillRoundedRectangle(&track, scroll_track_brush);
+                target.FillRoundedRectangle(&thumb, scroll_thumb_brush);
             }
         }
 
@@ -1164,7 +1241,7 @@ impl Palette {
                     right: width,
                     bottom: footer_top + 1.0,
                 },
-                &separator_brush,
+                separator_brush,
             );
         }
         let selected_preset = self.selected_item().is_some_and(|item| {
@@ -1191,7 +1268,7 @@ impl Palette {
             right: width - pad,
             bottom: height,
         };
-        draw_text(target, hint, &formats.hint, &hint_rect, &hint_brush);
+        draw_text(target, hint, &formats.hint, &hint_rect, hint_brush);
 
         Ok(())
     }

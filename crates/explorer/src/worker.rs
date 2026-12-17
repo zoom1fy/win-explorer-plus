@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use wxp_core::{
@@ -35,6 +35,9 @@ pub(crate) struct Worker {
     /// Recently enumerated shell entries, reused by the consecutive
     /// `windows()`/`tabs()`/`tab_index_entries()` calls of one monitor poll.
     shell_entries: Option<(Instant, Vec<ShellEntry>)>,
+    /// Recently read active tab per window handle, shared by
+    /// `tab_index_entries()` and `active_tab()` within one monitor cycle.
+    active_tabs: HashMap<isize, (Instant, Option<usize>)>,
     _com: ComGuard,
 }
 
@@ -54,6 +57,7 @@ impl Worker {
         Ok(Self {
             uia,
             shell_entries: None,
+            active_tabs: HashMap::new(),
             _com: com,
         })
     }
@@ -71,6 +75,10 @@ impl Worker {
 
     fn invalidate_shell_entries(&mut self) {
         self.shell_entries = None;
+    }
+
+    fn invalidate_active_tabs(&mut self) {
+        self.active_tabs.clear();
     }
 
     fn uia(&mut self) -> Result<&mut Uia, ExplorerError> {
@@ -163,15 +171,12 @@ impl Worker {
             if !has_tabs {
                 continue;
             }
-            let active = match self.uia.as_mut() {
-                Some(uia) => match uia.active_tab(handle) {
-                    Ok(active) => active,
-                    Err(error) => {
-                        tracing::debug!(window = %window, %error, "active tab unavailable");
-                        None
-                    }
-                },
-                None => None,
+            let active = match self.cached_active_tab(window) {
+                Ok(active) => active,
+                Err(error) => {
+                    tracing::debug!(window = %window, %error, "active tab unavailable");
+                    None
+                }
             };
             let mut ordinal = 0u32;
             for entry in entries.iter().filter(|entry| entry.handle == handle) {
@@ -235,41 +240,56 @@ impl Worker {
         Ok(rect)
     }
 
+    fn cached_active_tab(&mut self, window: WindowHandle) -> Result<Option<usize>, ExplorerError> {
+        if !win32::is_window(window.get()) {
+            return Err(ExplorerError::WindowGone);
+        }
+        let handle = window.get();
+        if let Some((cached_at, active)) = self.active_tabs.get(&handle) {
+            if cached_at.elapsed() < SHELL_CACHE_TTL {
+                return Ok(*active);
+            }
+        }
+        let started = Instant::now();
+        let Some(uia) = self.uia.as_mut() else {
+            return Ok(None);
+        };
+        match uia.active_tab(handle) {
+            Ok(active) => {
+                self.active_tabs.insert(handle, (Instant::now(), active));
+                tracing::debug!(
+                    window = %window,
+                    active = ?active,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "read active tab"
+                );
+                Ok(active)
+            }
+            Err(error) => {
+                // Minimized windows may not expose their XAML tab strip.
+                // The active tab is a hint, never a reason to fail a capture;
+                // errors are not cached so the next call can retry.
+                self.active_tabs.remove(&handle);
+                tracing::debug!(
+                    window = %window,
+                    %error,
+                    "active tab is unavailable; using None"
+                );
+                Ok(None)
+            }
+        }
+    }
+
     pub(crate) fn active_tab(
         &mut self,
         window: WindowHandle,
     ) -> Result<Option<usize>, ExplorerError> {
-        let started = Instant::now();
-        if !win32::is_window(window.get()) {
-            return Err(ExplorerError::WindowGone);
-        }
-        let active = match self.uia.as_mut() {
-            Some(uia) => match uia.active_tab(window.get()) {
-                Ok(active) => active,
-                Err(error) => {
-                    // Minimized windows may not expose their XAML tab strip.
-                    // The active tab is a hint, never a reason to fail a capture.
-                    tracing::debug!(
-                        window = %window,
-                        %error,
-                        "active tab is unavailable; using None"
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
-        tracing::debug!(
-            window = %window,
-            active = ?active,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "read active tab"
-        );
-        Ok(active)
+        self.cached_active_tab(window)
     }
 
     pub(crate) fn open_window(&mut self) -> Result<WindowHandle, ExplorerError> {
         let started = Instant::now();
+        self.invalidate_active_tabs();
         let before: HashSet<isize> = win32::enum_explorer_windows().into_iter().collect();
         std::process::Command::new("explorer.exe")
             .arg(NEW_WINDOW_ARGUMENT)
@@ -314,6 +334,7 @@ impl Worker {
             return Err(ExplorerError::WindowGone);
         }
         let before = self.tab_count(window.get())?;
+        self.invalidate_active_tabs();
         self.uia()?.add_tab(window.get())?;
 
         let deadline = Instant::now() + TAB_TIMEOUT;
@@ -357,6 +378,7 @@ impl Worker {
         }
 
         let started = Instant::now();
+        self.invalidate_active_tabs();
         loop {
             match com::navigate_tab(slot.window.get(), slot.index, location) {
                 Ok(()) => {
@@ -387,6 +409,7 @@ impl Worker {
             win32::restore_without_activation(slot.window.get());
             std::thread::sleep(Duration::from_millis(80));
         }
+        self.invalidate_active_tabs();
         self.uia()?.select_tab(slot.window.get(), slot.index)
     }
 
@@ -399,6 +422,7 @@ impl Worker {
             win32::restore_without_activation(slot.window.get());
             std::thread::sleep(Duration::from_millis(80));
         }
+        self.invalidate_active_tabs();
         self.uia()?.close_tab(slot.window.get(), slot.index)?;
         self.invalidate_shell_entries();
         Ok(())
@@ -420,6 +444,7 @@ impl Worker {
         if !win32::is_window(window.get()) {
             return Err(ExplorerError::WindowGone);
         }
+        self.invalidate_active_tabs();
         self.uia()?.close_window(window.get())?;
         self.invalidate_shell_entries();
         Ok(())
