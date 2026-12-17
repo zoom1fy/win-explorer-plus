@@ -42,7 +42,7 @@ wxp session show [<file>] [--json]           # показать сохранён
 wxp session history [--json]                 # последние 5 снимков (newest first)
 wxp session restore [<file>] [--dry-run] [--no-bounds] [--yes]
 
-wxp preset save <name>                       # сохранить текущие окна и вкладки как пресет
+wxp preset save <name>                       # сохранить текущее окно Explorer с его вкладками как пресет
 wxp preset list [--json]
 wxp preset show <name|id> [--json]
 wxp preset restore <name|id> [--dry-run] [--no-bounds] [--yes]
@@ -55,6 +55,11 @@ wxp preset alias <name|id> <tab-index> <alias|->   # алиас вкладки; 
 `--dry-run` печатает план и ничего не открывает. Код возврата `3` означает
 частичное восстановление (подробности — в отчёте), `2` — неоднозначную ссылку
 на пресет (`1111` совпал с несколькими id).
+
+Пресет — это **одно окно Explorer со всеми его вкладками**: `preset save` берёт
+текущее (верхнее не свёрнутое) окно, а `preset restore` открывает новое окно с этими
+вкладками. Полная сессия (`session save/restore` и автоснимок) по-прежнему хранит все
+окна. Старые многооконные пресеты читаются и восстанавливаются как раньше.
 
 Пресеты: `<name|id>` — имя (без учёта регистра), полный UUID или его hex-префикс
 (от 4 символов, дефисы игнорируются). `<tab-index>` в `preset alias` — сквозной
@@ -70,17 +75,19 @@ wxp preset alias <name|id> <tab-index> <alias|->   # алиас вкладки; 
 `wxp-desktop.exe` (`target\release\wxp-desktop.exe`) живёт в области уведомлений:
 
 * **правый клик** по иконке — меню: «Restore last session», «Save current session»,
-  «Save current as preset» (имя `Preset YYYY-MM-DD HH-MM-SS`), список пресетов
-  (подменю: «Restore», «Rename…», «Delete…»), «Settings…», «Exit»;
+  «Save current window as preset» (одно окно со всеми вкладками; имя
+  `Preset YYYY-MM-DD HH-MM-SS`), список пресетов (подменю: «Restore», «Rename…»,
+  «Delete…»), «Settings…», «Exit»;
 * **левый клик** — окно настроек (галочки «Start with Windows (tray)» и
   «Autosave the session in the background», кнопки OK / Cancel);
 * **палитра (глобальный хоткей `Ctrl+Shift+E`)**: окно `WinExplorer+ Palette`
   поверх всех окон с DWM backdrop, скруглёнными углами, тёмной/светлой темой и
   DPI-масштабированием. В обычном режиме вкладки всех окон Explorer ищутся по
   заголовку и пути (токены без учёта регистра); префикс `>` включает режим
-  команд: «Restore last session», «Save current session», «Save current as
-  preset», «Restore preset: …», «Rename preset: …» (открывает inline-редактор
-  имени), «Delete preset: …» (с подтверждением), «Open settings». `Enter` — перейти к вкладке или
+  команд: «Restore last session», «Save current session», «Save current window
+  as preset» (одно окно с вкладками), «Restore preset: …», «Rename preset: …»
+  (открывает inline-редактор имени), «Delete preset: …» (с подтверждением),
+  «Open settings». `Enter` — перейти к вкладке или
   выполнить команду, `Ctrl+Del` — закрыть выбранную вкладку, `Ctrl+S` — сохранить
   текущую сессию как пресет, `F2` — переименовать выбранную вкладку (Enter
   сохраняет алиас, Esc отменяет, пустое значение снимает алиас), `F3` —

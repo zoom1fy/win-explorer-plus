@@ -171,9 +171,9 @@ live-проверка многомониторного/высокого DPI.
 
 | Метрика | Значение | Как измерено |
 |---|---|---|
-| Размер `wxp-desktop.exe` (release) | **1.23 МБ** (1 291 776 байт) | `Get-Item target\release\wxp-desktop.exe` |
-| Размер `wxp.exe` (release) | 1.28 МБ (1 346 048 байт) | не изменился |
-| Unit-тесты | **121** (core 59, explorer 4, store 34, desktop 24) | `cargo test --workspace` |
+| Размер `wxp-desktop.exe` (release) | **1.24 МБ** (1 297 408 байт) | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp.exe` (release) | 1.29 МБ (1 348 608 байт) | `Get-Item target\release\wxp.exe` |
+| Unit-тесты | **123** (core 61, explorer 4, store 34, desktop 25) | `cargo test --workspace` |
 | Интеграционный тест (3 вкладки) | 1 passed, 10.37 с | `session_roundtrip --ignored` |
 | Память трея (idle, 1 видимое окно / 3 вкладки, оверлей видим) | **35.1 МБ working set / 14.1 МБ private**, handles 319, threads 20 | `Get-Process` через 5 с idle (release, без debug-логов) |
 | CPU idle (autosave poll 1 с + live-кэш) | **94–234 мс за 5 с** (1.9–4.7% одного ядра; зависит от фоновой нагрузки, вклад даёт воркер UIA/COM) | `TotalProcessorTime` |
@@ -261,6 +261,27 @@ Live-проверки release-сборки (изолированная `WXP_DATA
 Ограничения: нет правого клика/контекстного меню и accessibility-слоя;
 многомониторный/высокий DPI оверлея live не проверялся (DPI читается через
 `GetDpiForWindow`, масштаб применяется ко всем метрикам и шрифтам).
+
+## Уточнение семантики пресетов — 2026-12-17
+
+Пресет теперь описывает одно рабочее окно Explorer со всеми его вкладками:
+`PresetService::save_current` берёт верхнее не свёрнутое окно (Z-order из
+`Explorer::windows()`, свёрнутые — только fallback), а `preset restore` открывает
+одно окно с сохранёнными вкладками. Старые многооконные пресеты читаются и
+восстанавливаются как раньше; полные сессии по-прежнему хранят все окна.
+
+Live-проверка CLI (release, временный `WXP_DATA_DIR`, окно пользователя
+`hwnd=197912` не затрагивалось):
+
+* временное окно с 5 вкладками (`Windows`, `System32`, `Ivan`, `Documents`,
+  `Public`), bounds `140,160 900x580`, активная вкладка 2;
+* `wxp preset save Work` — **621 мс**; в `presets/<uuid>.json` ровно 1 окно,
+  5 вкладок, `active_tab=2`, сохранены bounds и порядок путей;
+* временное окно закрыто, `wxp preset restore Work --yes` — **6424 мс**;
+  открылось одно новое окно (5 вкладок, активная 2, те же bounds), захват
+  `wxp session capture` подтвердил все 5 путей; окно закрыто после проверки;
+* unit-тесты: topmost non-minimized выбор, fallback на свёрнутое окно без
+  активной вкладки, компактная метка `5t` против `2w/5t` у legacy-пресета.
 
 ## Как повторить
 
