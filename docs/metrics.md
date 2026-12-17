@@ -171,9 +171,9 @@ live-проверка многомониторного/высокого DPI.
 
 | Метрика | Значение | Как измерено |
 |---|---|---|
-| Размер `wxp-desktop.exe` (release) | **1.25 МБ** (1 309 696 байт) | `Get-Item target\release\wxp-desktop.exe` |
-| Размер `wxp.exe` (release) | 1.29 МБ (1 348 608 байт) | `Get-Item target\release\wxp.exe` |
-| Unit-тесты | **125** (core 61, explorer 4, store 34, desktop 26) | `cargo test --workspace` |
+| Размер `wxp-desktop.exe` (release) | **1.26 МБ** (1 322 496 байт) | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp.exe` (release) | 1.29 МБ (1 352 192 байт) | `Get-Item target\release\wxp.exe` |
+| Unit-тесты | **127** (core 61, explorer 4, store 34, desktop 28) | `cargo test --workspace` |
 | Интеграционный тест (3 вкладки) | 1 passed, 10.37 с | `session_roundtrip --ignored` |
 | Память трея (idle, 1 видимое окно / 3 вкладки, оверлей видим) | **35.1 МБ working set / 14.1 МБ private**, handles 319, threads 20 | `Get-Process` через 5 с idle (release, без debug-логов) |
 | CPU idle (autosave poll 1 с + live-кэш) | **94–234 мс за 5 с** (1.9–4.7% одного ядра; зависит от фоновой нагрузки, вклад даёт воркер UIA/COM) | `TotalProcessorTime` |
@@ -308,19 +308,22 @@ Live-проверка CLI (release, временный `WXP_DATA_DIR`, окно 
 | Цикл monitor'а (`refresh_index` + autosave snapshot) | `IShellWindows` перечитывался для `windows()` и затем для каждой `tabs()` (N+2 COM-прохода); `read window tabs` ~14–16 мс | один проход на цикл: `Worker` кэширует `ShellEntry` 150 мс, мутации сбрасывают кэш; `read window tabs` **0 мс**, `enumerated Explorer windows` **0–1 мс** (было 15–17 мс) |
 | Периодический refresh открытой палитры | каждую секунду читал и парсил `session.json` и все `presets/*.json` в UI-потоке | обновляет только вкладки из `TabIndex`; при неизменном списке не фильтрует и не перерисовывает; диск читается только при открытии палитры |
 | Отрисовка оверлея | 4 новых `ID2D1SolidColorBrush` и `Vec<u16>` на каждую строку каждый кадр | кисти кэшируются на render target; UTF-16 для `DrawText` кодируется в стековый буфер (≤128 байт) без heap-аллокации |
-| Простой оверлея без окон Explorer | поток просыпался каждые 2 мс (500 Гц) | 20 мс (50 Гц), при видимых окнах остаются 2 мс для плавного drag/minimize |
+| Отрисовка палитры | 11 новых `ID2D1SolidColorBrush` на каждый кадр | `PaletteBrushes` кэшируются на render target/тему и пересоздаются при `open`/resize/потере target |
+| Простой оверлея | 2 мс (500 Гц) при видимых окнах, 20 мс без окон; плюс UIA-валидация каждые 5 с на окно | 8 мс (125 Гц) статично при видимых окнах, 1 мс при движении/анимации, 20 мс без окон; периодическая 5-секундная UIA-валидация убрана (геометрия обновляется по move/resize/DPI/theme/restore, retry только пока `tab_view` ещё `None`) |
+| Активная вкладка в цикле monitor'а | UIA `active_tab` дважды на окно за цикл (`refresh_index` + snapshot) | `Worker` кэширует активную вкладку 150 мс; мутации сбрасывают кэш, ошибки не кэшируются — один UIA-запрос на окно за цикл |
 | Палитра: вторичная строка пути | `as_navigate_arg().into_owned()` аллоцировал строку на каждую строку каждый кадр | `Location::as_navigate_arg` возвращает заимствованный `Cow` для UTF-8 путей; алиасы форматируются как раньше |
 | Hover-тултип: определение класса окна | `String::from_utf16_lossy` каждые 120 мс | сравнение UTF-16 напрямую, без аллокации |
 
 Live-замер release-сборки (`WXP_DATA_DIR` = временная папка, 2 временных окна Explorer,
-3 вкладки, idle 10 с после прогрева): **171.9 мс CPU за 10 с** (85.9 мс / 5 с),
-19 потоков, 330 handles, 37.7 МБ working set / 17.0 МБ private. В логе на каждом
-цикле `read tab index tabs=3 elapsed_ms=15` + `read window tabs ... elapsed_ms=0` +
-`read active tab ... elapsed_ms=1–2`. Временные окна закрыты, временные данные удалены.
+3 вкладки, idle 10 с после прогрева): **125.0 мс CPU за 10 с** (62.5 мс / 5 с) —
+на ~27% меньше промежуточного замера 171.9 мс / 10 с после первой волны оптимизаций;
+19 потоков, 326 handles, 37.5 МБ working set / 16.6 МБ private. Временные окна закрыты,
+временные данные удалены.
 
-Остаётся осознанным компромиссом: опрос 2 мс при наличии видимых окон Explorer —
-цена плавного следования оверлея за drag/minimize/maximize; переход на WinEvent-hook
-даст меньший CPU, но требует отдельной аккуратной проверки гонок с перерисовкой.
+Остаётся осознанным компромиссом: опрос 8 мс при наличии статичных видимых окон
+Explorer (1 мс во время движения/анимации) — цена плавного следования оверлея за
+drag/minimize/maximize; переход на WinEvent-hook даст меньший CPU, но требует
+отдельной аккуратной проверки гонок с перерисовкой.
 
 ## Список пресетов в палитре — 2026-12-17
 
@@ -341,6 +344,27 @@ Live-проверка (debug, временный `WXP_DATA_DIR` с пресет�
 вернул список; `> home` + `Del` открыл диалог «Delete preset "Home"?» → `Yes` →
 файл `Home` удалён, остался `Work`. Unit-тест `greater_than_switches_to_command_mode`
 обновлён под одну строку на пресет.
+
+## Окно настроек — 2026-12-17
+
+Нативное Win32-окно с чекбоксами заменено на кастомное безрамочное окно
+`WxpSettingsWindow` в стиле палитры: Direct2D/DirectWrite, DWM backdrop
+(`DWMSBT_TRANSIENTWINDOW`), скруглённые углы, тёмная/светлая тема; карточки
+«Start with Windows» и «Autosave session» с toggle-переключателями, карточка
+«Data folder», подсказка хоткеев и кнопки Cancel / Save. Hit-testing и состояния
+hover/focus считаются в DIP; заголовок перетаскивает окно, `WM_DPICHANGED`
+пересоздаёт форматы и масштаб. Клавиатура: `Tab`/`Shift+Tab` — фокус,
+`Space` — переключить/нажать, `Enter` — сохранить, `Esc`/X/Cancel — закрыть;
+`IsDialogMessageW` из главного цикла убран.
+
+Live-проверка (debug, временный `WXP_DATA_DIR`): окно открыто левым кликом по
+трею, `PrintWindow` подтвердил вёрстку (бейдж `W+`, заголовок, две карточки с
+переключателями, Data folder, Cancel/Save), фокус-кольцо на выбранной карточке;
+клик по Autosave переключил тумблер и `Save` записал `autosave.enabled=false` в
+временный `settings.json` и закрыл окно; `Tab` + `Space` переключили Autosave с
+клавиатуры, `Esc` закрыл окно, повторное открытие и клик по X также закрыли окно.
+Добавлены unit-тесты `focus_cycles_through_controls_in_both_directions` и
+`hit_test_matches_cards_buttons_and_close_across_dpi_scales` (масштабы 1.0–2.0).
 
 ## Как повторить
 
