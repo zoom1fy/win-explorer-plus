@@ -171,7 +171,7 @@ live-проверка многомониторного/высокого DPI.
 
 | Метрика | Значение | Как измерено |
 |---|---|---|
-| Размер `wxp-desktop.exe` (release) | **1.25 МБ** (1 309 184 байт) | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp-desktop.exe` (release) | **1.25 МБ** (1 309 696 байт) | `Get-Item target\release\wxp-desktop.exe` |
 | Размер `wxp.exe` (release) | 1.29 МБ (1 348 608 байт) | `Get-Item target\release\wxp.exe` |
 | Unit-тесты | **125** (core 61, explorer 4, store 34, desktop 26) | `cargo test --workspace` |
 | Интеграционный тест (3 вкладки) | 1 passed, 10.37 с | `session_roundtrip --ignored` |
@@ -321,6 +321,26 @@ Live-замер release-сборки (`WXP_DATA_DIR` = временная пап
 Остаётся осознанным компромиссом: опрос 2 мс при наличии видимых окон Explorer —
 цена плавного следования оверлея за drag/minimize/maximize; переход на WinEvent-hook
 даст меньший CPU, но требует отдельной аккуратной проверки гонок с перерисовкой.
+
+## Список пресетов в палитре — 2026-12-17
+
+В режиме `>` убран дублирующий вывод действий: вместо строк «Restore preset: …»,
+«Rename preset: …», «Delete preset: …» на каждый пресет показывается одна строка
+«Preset: имя (Nt)». `Enter` восстанавливает выбранный пресет, `F2` открывает
+inline-редактор имени, `Del` (и `Ctrl+Del` на пресете) удаляет с подтверждением;
+футер меняет подсказку на `Enter restore   F2 rename   Del delete   Esc close`.
+`Esc` в редакторе имени возвращает к списку пресетов, а не закрывает палитру.
+Горячая клавиша `Ctrl+S` в обычном режиме убрана, чтобы случайно не создавались
+автоименованные `Preset …`; сохранение осталось в команде `>` «Save current window
+as preset» и в меню трея.
+
+Live-проверка (debug, временный `WXP_DATA_DIR` с пресетами `Work` и `Home`):
+`>` показал 5 строк (`Save current session`, `Save current window as preset`,
+`Preset: Home (2t)`, `Preset: Work (5t)`, `Open settings`); `> work` — одну строку
+`Preset: Work (5t)` с подсказкой хоткеев; `F2` открыл редактор с `Work`; `Esc`
+вернул список; `> home` + `Del` открыл диалог «Delete preset "Home"?» → `Yes` →
+файл `Home` удалён, остался `Work`. Unit-тест `greater_than_switches_to_command_mode`
+обновлён под одну строку на пресет.
 
 ## Как повторить
 
