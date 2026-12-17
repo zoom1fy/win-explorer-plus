@@ -171,9 +171,9 @@ live-проверка многомониторного/высокого DPI.
 
 | Метрика | Значение | Как измерено |
 |---|---|---|
-| Размер `wxp-desktop.exe` (release) | **1.26 МБ** (1 322 496 байт) | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp-desktop.exe` (release) | **1.28 МБ** (1 337 344 байт) | `Get-Item target\release\wxp-desktop.exe` |
 | Размер `wxp.exe` (release) | 1.29 МБ (1 352 192 байт) | `Get-Item target\release\wxp.exe` |
-| Unit-тесты | **127** (core 61, explorer 4, store 34, desktop 28) | `cargo test --workspace` |
+| Unit-тесты | **129** (core 61, explorer 4, store 34, desktop 30) | `cargo test --workspace` |
 | Интеграционный тест (3 вкладки) | 1 passed, 10.37 с | `session_roundtrip --ignored` |
 | Память трея (idle, 1 видимое окно / 3 вкладки, оверлей видим) | **35.1 МБ working set / 14.1 МБ private**, handles 319, threads 20 | `Get-Process` через 5 с idle (release, без debug-логов) |
 | CPU idle (autosave poll 1 с + live-кэш) | **94–234 мс за 5 с** (1.9–4.7% одного ядра; зависит от фоновой нагрузки, вклад даёт воркер UIA/COM) | `TotalProcessorTime` |
@@ -365,6 +365,55 @@ Live-проверка (debug, временный `WXP_DATA_DIR`): окно от�
 клавиатуры, `Esc` закрыл окно, повторное открытие и клик по X также закрыли окно.
 Добавлены unit-тесты `focus_cycles_through_controls_in_both_directions` и
 `hit_test_matches_cards_buttons_and_close_across_dpi_scales` (масштабы 1.0–2.0).
+
+## Без вспышки нативных вкладок при сворачивании — 2026-12-17
+
+Симптом: при клике по иконке Explorer на панели задач окно сворачивается, и на
+~150–250 мс показывается нативная полоса вкладок Windows. Причина: наш оверлей —
+owned-попап; Windows при сворачивании владельца мгновенно скрывает owned-окно
+(проверено: `IsWindowVisible(overlay)=false` уже без нашего `hide()`), а DWM
+анимирует только нативный кадр Explorer — без оверлея. Оставлять оверлей видимым
+бесполезно: система всё равно его скрывает.
+
+Исправление: на время жизни оверлея владельцу выставляется
+`DWMWA_TRANSITIONS_FORCEDISABLED=1` (если атрибут уже был включён — не трогаем и
+не сбрасываем чужое значение); при удалении оверлея/выходе возвращается `0`.
+Сворачивание/восстановление Explorer становятся мгновенными, поэтому кадр с
+нативной полосой не успевает появиться. Tradeoff: у окон с активным оверлеем
+отключены DWM-анимации minimize/restore/maximize.
+
+Live-проверка (debug, временный `WXP_DATA_DIR`, scratch-окно 3 вкладки, кадры
+экрана через `CopyFromScreen`): до фикса кадр на 128–152 мс после `SW_MINIMIZE`
+показывал уменьшающееся окно со стандартными вкладками; после фикса первый же
+кадр после minimize уже без окна и без нативных вкладок, а кадр сразу после
+`SW_RESTORE` показывает окно уже с нашим оверлеем (`Windows | System32 | Ivan`);
+лог `tab overlay: created ... transitions_forced=true`.
+
+## Кастомные подтверждения и алерты — 2026-12-17
+
+`MessageBoxW` в приложении заменён на `message_dialog.rs` (`WxpMessageDialog`) в
+стиле окна настроек: Direct2D/DirectWrite, DWM `DWMSBT_TRANSIENTWINDOW`/скругление,
+тёмная/светлая тема, акцент/опасность (красный для destructive/error), бейдж
+`?`/`!`, заголовок, переносимый по словам текст (высота по метрикам
+`IDWriteTextLayout`), подсказка клавиш, кнопки с hover/focus, крестик и
+перетаскивание за заголовок. Пока диалог открыт, владелец отключается
+(`EnableWindow(false)`) и получает фокус обратно после закрытия; `Tab`/`Space`/
+`Enter`/`Esc` работают с клавиатуры. Заменены: подтверждение удаления пресета
+(Destructive), вопрос восстановления сессии после ребута (Confirm), ошибки
+сохранения/приложения (Error) и фатальная ошибка запуска в `main` (Error).
+Нативный `MessageBoxW` остался только как fallback при отказе создать кастомное
+окно.
+
+Live-проверка (debug, временный `WXP_DATA_DIR`):
+- вопрос восстановления сессии — `WxpMessageDialog` 460×188, `?`, заголовок
+  «Restore previous session?», две кнопки Not now/Restore, `Esc` закрыл без
+  восстановления;
+- удаление пресета `Home` из палитры (`>` → Del) — диалог 460×170, красный `!` и
+  кнопка Delete; `Esc` оставил файл, повторный `Enter` удалил пресет и закрыл окно;
+- фатальный запуск с `WXP_DATA_DIR`, указывающим на файл, — Error-диалог 460×206
+  с переносом текста ошибки; `Enter` закрыл окно и процесс завершился.
+Добавлены unit-тесты `layout_grows_with_wrapped_message_and_places_buttons` и
+`hit_test_matches_buttons_close_and_empty_area_across_dpi` (DPI 1.0–2.0).
 
 ## Как повторить
 

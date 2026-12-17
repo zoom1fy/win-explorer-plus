@@ -551,6 +551,8 @@ crates/desktop/src/
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
 ├─ settings_window.rs // кастомное Direct2D/DirectWrite-окно настроек: карточки-переключатели,
 │                     // Data folder, Save/Cancel, темы, DWM backdrop, клавиатура
+├─ message_dialog.rs  // кастомные модальные подтверждения/алерты (Direct2D/DirectWrite,
+│                     // destructive/error варианты, wrap-текст, клавиатура, fallback MessageBox)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
 ├─ status.rs          // потокобезопасная строка статуса + PostMessage(WM_APP_STATUS)
 ├─ messages.rs        // WM_APP_* идентификаторы
@@ -577,6 +579,15 @@ crates/desktop/src/
   окно (`WM_NCHITTEST=HTCAPTION`), `Tab`/`Shift+Tab`/`Space`/`Enter`/`Esc`
   обрабатываются в `settings_wnd_proc` (поэтому `IsDialogMessageW` в главном цикле
   больше не нужен).
+* Подтверждения и алерты (`message_dialog.rs`): `MessageBoxW` заменён на `WxpMessageDialog`
+  с тем же DWM backdrop/темой и Direct2D/DirectWrite-вёрсткой. Виды: `Confirm`
+  (акцентный `?`, например восстановление сессии после ребута), `Destructive`
+  (красные `!`/кнопка, удаление пресета), `Error` (красный `!`, OK; ошибки
+  сохранения и фатальный сбой запуска). Высота вычисляется по метрикам
+  `IDWriteTextLayout` с переносом текста; модальный цикл в `show()` отключает
+  владельца на время показа, затем возвращает фокус; поддерживаются мышь,
+  `Tab`/`Space`/`Enter`/`Esc`, X и перетаскивание за заголовок. При отказе создать
+  кастомное окно используется нативный `MessageBoxW` как fallback.
 * Палитра (`palette.rs`, `tab_index.rs`): скрытое `WS_POPUP`-окно
   (`WxpPaletteWindow`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `WM_NCCALCSIZE` без рамки,
   `WM_NCHITTEST=HTCLIENT`); по `Ctrl+Shift+E` (`RegisterHotKey` на окне трея) или
@@ -644,12 +655,17 @@ crates/desktop/src/
   у правого края); это устраняет шов, когда DWM backdrop маленького owned-попапа
   тонируется иначе, чем заголовок Explorer (акцент/обои/active state). Проба
   обновляется при смене темы; окно перерисовывается в этот цвет вместо прозрачного
-  Clear.
+  Clear. На время жизни оверлея владельцу выставляется
+  `DWMWA_TRANSITIONS_FORCEDISABLED=1` (если он ещё не был включён кем-то другим;
+  при удалении оверлея возвращается `0`): Windows мгновенно скрывает owned-попап
+  при сворачивании и анимирует только нативный кадр Explorer, из-за чего нативная
+  полоса вкладок мелькала в minimize/restore-анимации; с отключёнными переходами
+  сворачивание/восстановление мгновенные и вспышки нет.
   Поток оверлея не блокируется на UIA: геометрия и действия (`activate`, `close`,
   `open_tab`, `refresh_index`) выполняются в короткоживущих потоках и приходят
   через `mpsc` (`OverlayEvent`). Ожидание — высокоточный waitable timer
-  (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`): 2 мс в покое, 1 мс при движении/анимации
-  (вместо системного тика 15.6 мс). Из UIA-геометрии один раз извлекаются `StripInsets`
+  (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`): 8 мс в покое при видимых окнах, 20 мс
+  без окон, 1 мс при движении/анимации (вместо системного тика 15.6 мс). Из UIA-геометрии один раз извлекаются `StripInsets`
   в DIP (отступы `TabView` от frame окна), после чего `tab_view` на каждом тике
   выводится из `GetWindowRect` — поэтому move/resize/maximize/unmaximize и смена DPI
   не ждут UIA и не накапливают ошибку ширины; при чистом движении раскладка не
