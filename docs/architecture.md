@@ -542,6 +542,7 @@ crates/desktop/src/
 ├─ tab_index.rs       // общий кэш вкладок, live-алиасы/цвета (LCS reconcile), фильтрация,
 │                     // команды `>`
 ├─ tab_overlay.rs     // отдельный поток + owned no-activate Direct2D-оверлей полосы вкладок
+├─ folder_icon.rs     // нативная иконка папки Windows (`SIID_FOLDER`) → premultiplied BGRA
 ├─ tab_colors.rs      // RGB-палитра 8 цветов вкладок и дефолтный цвет папки
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
 ├─ settings_window.rs // простое Win32-окно настроек (чекбоксы autostart/autosave, OK/Cancel)
@@ -615,8 +616,11 @@ crates/desktop/src/
   кнопки-шевроны ‹ ›, прокрутка работает колесом и кнопками, активная вкладка
   автоматически подкручивается в видимую область. При обычном числе вкладок «+»
   стоит сразу после последней. Рендер — Direct2D/DirectWrite (программный render
-  target, общие кисти с SetColor/SetOpacity): folder/close/plus/шевроны Segoe Fluent
-  Icons, алиас/заголовок, цвет папки, тинт активной вкладки, тонкие сепараторы.
+  target, общие кисти с SetColor/SetOpacity): иконка вкладки — нативная жёлтая папка
+  Windows из `SHGetStockIconInfo(SIID_FOLDER)` (16/32 px `HICON` → premultiplied BGRA
+  → `ID2D1Bitmap`; для цветных вкладок — тонированная копия с сохранением светотени),
+  close/plus/шевроны — Segoe Fluent Icons, алиас/заголовок, тинт активной вкладки,
+  тонкие сепараторы.
   Фон окна — непрозрачный цвет нативного заголовка Explorer, снятый `PrintWindow`
   в полосе под кнопками minimize/maximize/close (`sample_titlebar_color`, DIP-точки
   у правого края); это устраняет шов, когда DWM backdrop маленького owned-попапа
