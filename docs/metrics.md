@@ -171,9 +171,9 @@ live-проверка многомониторного/высокого DPI.
 
 | Метрика | Значение | Как измерено |
 |---|---|---|
-| Размер `wxp-desktop.exe` (release) | **1.24 МБ** (1 297 408 байт) | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp-desktop.exe` (release) | **1.24 МБ** (1 297 920 байт) | `Get-Item target\release\wxp-desktop.exe` |
 | Размер `wxp.exe` (release) | 1.29 МБ (1 348 608 байт) | `Get-Item target\release\wxp.exe` |
-| Unit-тесты | **123** (core 61, explorer 4, store 34, desktop 25) | `cargo test --workspace` |
+| Unit-тесты | **124** (core 61, explorer 4, store 34, desktop 25) | `cargo test --workspace` |
 | Интеграционный тест (3 вкладки) | 1 passed, 10.37 с | `session_roundtrip --ignored` |
 | Память трея (idle, 1 видимое окно / 3 вкладки, оверлей видим) | **35.1 МБ working set / 14.1 МБ private**, handles 319, threads 20 | `Get-Process` через 5 с idle (release, без debug-логов) |
 | CPU idle (autosave poll 1 с + live-кэш) | **94–234 мс за 5 с** (1.9–4.7% одного ядра; зависит от фоновой нагрузки, вклад даёт воркер UIA/COM) | `TotalProcessorTime` |
@@ -233,6 +233,15 @@ Live-проверки release-сборки (изолированная `WXP_DATA
   диалог «Delete preset "Home"? This cannot be undone.» → `Yes` → пресет и его файл
   удалены, остался только `Office`. В трее каждый пресет — подменю `Restore /
   Rename… / Delete…`, использующее те же обработчики;
+* **оверлей после восстановления пресета (исправлено 2026-12-17)**: раньше
+  `busy` останавливал обновление `TabIndex` на всё время restore, и новый Explorer
+  показывал нативную полосу вкладок 4–6 с — до следующего poll monitor уже после
+  завершения восстановления. Теперь `RestoreSink::window_opened`/`tab_opened`/
+  `finished` из `DesktopSink` обновляют кэш по ходу restore. Live-прогон с пресетом
+  из 5 вкладок (`placement=maximized`): окно открыто в `09:51:42.660`, оверлей создан
+  в `09:51:43.283` и получил геометрию в `09:51:43.355`, тогда как вкладки
+  продолжали открываться до `09:51:46.487`; холодный первый UIA-запрос занял ~0.62 с,
+  после чего нативная полоса закрыта оверлеем без minimize/restore;
 * **полировка палитры**: цвет вкладки — квадратный swatch, активная — accent-точка,
   текст не заходит под индикаторы; при 12 вкладках справа появился скроллбар
   (thumb переезжает при прокрутке), длинный запрос показывает хвост с курсором,

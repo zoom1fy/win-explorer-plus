@@ -350,6 +350,7 @@ pub struct RestorePolicy {
 
 pub trait RestoreSink {
     fn window_started(&self, i: usize, total: usize) {}
+    fn window_opened(&self, i: usize, handle: WindowHandle) {}
     fn tab_opened(&self, w: usize, t: usize, total: usize) {}
     fn warning(&self, w: &Warning) {}
     fn finished(&self, report: &RestoreReport) {}
@@ -588,7 +589,11 @@ crates/desktop/src/
   заданием воркера (один проход `IShellWindows` + один UIA-запрос `active_tab` на
   окно). При открытии палитра сразу показывает кэш и запускает фоновое обновление;
   пока палитра открыта или жив поток оверлея, monitor обновляет кэш каждый poll и при
-  открытой палитре шлёт `WM_APP_PALETTE_REFRESH`. `revision` растёт только при
+  открытой палитре шлёт `WM_APP_PALETTE_REFRESH`. Во время восстановления
+  `DesktopSink` дополнительно обновляет кэш в `window_opened` (сразу после
+  `open_window`, до применения bounds и вкладок), `tab_opened` и `finished`, чтобы
+  оверлей прикрепился к новому окну уже во время restore, а не ждал следующего poll
+  monitor. `revision` растёт только при
   реальном изменении состава/заголовков/активности/меток. `merge_aliases` переносит
   алиасы и цвета по LCS (`reconcile_locations`) и применяет записи
   `pending_aliases`, загруженные из `aliases.json` при старте, сопоставляя их по
