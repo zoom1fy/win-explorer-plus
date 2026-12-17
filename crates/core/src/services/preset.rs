@@ -1,11 +1,11 @@
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::domain::{DomainError, Preset, PresetMeta, SessionSource};
+use crate::domain::{DomainError, Placement, Preset, PresetMeta, TabSnapshot, WindowSnapshot};
 use crate::ports::{Explorer, ExplorerError, PresetStore, StoreError};
 
 use super::restore::{RestorePolicy, RestoreReport, RestoreSink, restore_windows};
-use super::session::{SessionError, capture_snapshot, unix_now};
+use super::session::{SessionError, unix_now};
 
 /// Shortest accepted hex prefix of a preset id.
 const MIN_ID_PREFIX_LEN: usize = 4;
@@ -59,24 +59,52 @@ impl<'a> PresetService<'a> {
         Self { presets }
     }
 
-    /// Captures all current Explorer windows and tabs and stores them as a
-    /// new preset with a fresh id.
+    /// Captures the current Explorer window with all of its tabs and stores it
+    /// as a new single-window preset with a fresh id.
+    ///
+    /// Presets model a reusable working window, unlike full session snapshots:
+    /// the topmost non-minimized Explorer window is chosen (the order returned
+    /// by `Explorer::windows()` follows the window Z-order), with minimized
+    /// windows used as a fallback when no visible window exists. Existing
+    /// multi-window preset files remain readable and restorable.
     pub fn save_current(&self, explorer: &dyn Explorer, name: &str) -> Result<Preset, PresetError> {
         let name = self.ensure_name_available(name, None)?;
         let now = unix_now();
-        let snapshot = capture_snapshot(explorer, SessionSource::Manual, now)?;
-        if snapshot.windows.is_empty() {
-            return Err(PresetError::NoWindows);
+        let mut windows = explorer.windows()?;
+        windows.sort_by_key(|window| matches!(window.placement, Placement::Minimized));
+        for window in windows {
+            let observed = match explorer.tabs(window.handle) {
+                Ok(tabs) => tabs,
+                Err(ExplorerError::WindowGone) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if observed.is_empty() {
+                continue;
+            }
+            let active = explorer
+                .active_tab(window.handle)?
+                .unwrap_or(0)
+                .min(observed.len() - 1);
+            let tabs: Vec<TabSnapshot> = observed
+                .into_iter()
+                .map(|tab| TabSnapshot::new(tab.location, tab.title))
+                .collect();
+            let snapshot = WindowSnapshot::new(tabs, active)?.with_geometry(
+                Some(window.bounds),
+                window.placement,
+                window.monitor,
+            );
+            let preset = Preset::new(&name, vec![snapshot], Uuid::new_v4(), now)?;
+            self.presets.save(&preset)?;
+            tracing::info!(
+                preset = %preset.name,
+                windows = preset.windows.len(),
+                tabs = preset.tab_count(),
+                "preset saved"
+            );
+            return Ok(preset);
         }
-        let preset = Preset::new(&name, snapshot.windows, Uuid::new_v4(), now)?;
-        self.presets.save(&preset)?;
-        tracing::info!(
-            preset = %preset.name,
-            windows = preset.windows.len(),
-            tabs = preset.tab_count(),
-            "preset saved"
-        );
-        Ok(preset)
+        Err(PresetError::NoWindows)
     }
 
     /// Lists preset metadata (sorted by the store, name first).
@@ -293,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn save_current_captures_windows_and_saves() {
+    fn save_current_captures_one_window_with_all_its_tabs() {
         let store = MemoryPresetStore::default();
         let service = PresetService::new(&store);
         let explorer = explorer();
@@ -301,15 +329,72 @@ mod tests {
         let saved = service.save_current(&explorer, "  Работа  ").expect("save");
 
         assert_eq!(saved.name, "Работа");
-        assert_eq!(saved.windows.len(), 2);
-        assert_eq!(saved.tab_count(), 3);
+        assert_eq!(saved.windows.len(), 1);
+        assert_eq!(saved.tab_count(), 2);
         assert_eq!(saved.windows[0].active_tab, 1);
+        assert_eq!(saved.windows[0].tabs[0].location, loc(r"C:\Windows"));
         assert_eq!(store.len(), 1);
         assert_eq!(
             store.load(saved.id).expect("load").map(|p| p.name),
             Some("Работа".to_owned())
         );
         assert!(saved.created_at > 0);
+    }
+
+    #[test]
+    fn save_current_prefers_topmost_non_minimized_window() {
+        let store = MemoryPresetStore::default();
+        let service = PresetService::new(&store);
+        let explorer = FakeExplorer::new(primary_only())
+            .with_window_placement(
+                0x100,
+                &[r"C:\Minimized"],
+                Some(0),
+                bounds(),
+                Placement::Minimized,
+            )
+            .with_window_placement(
+                0x110,
+                &[r"C:\Top", r"C:\Second"],
+                Some(1),
+                bounds(),
+                Placement::Normal,
+            )
+            .with_window_placement(
+                0x120,
+                &[r"C:\Back", r"C:\Back2", r"C:\Back3"],
+                Some(0),
+                bounds(),
+                Placement::Normal,
+            );
+
+        let saved = service.save_current(&explorer, "Work").expect("save");
+
+        assert_eq!(saved.windows.len(), 1);
+        assert_eq!(saved.tab_count(), 2);
+        assert_eq!(saved.windows[0].tabs[0].location, loc(r"C:\Top"));
+        assert_eq!(saved.windows[0].active_tab, 1);
+        assert_eq!(saved.windows[0].placement, Placement::Normal);
+    }
+
+    #[test]
+    fn save_current_falls_back_to_minimized_window_without_active_tab() {
+        let store = MemoryPresetStore::default();
+        let service = PresetService::new(&store);
+        let explorer = FakeExplorer::new(primary_only()).with_window_placement(
+            0x100,
+            &[r"C:\Minimized"],
+            None,
+            bounds(),
+            Placement::Minimized,
+        );
+
+        let saved = service.save_current(&explorer, "Work").expect("save");
+
+        assert_eq!(saved.windows.len(), 1);
+        assert_eq!(saved.tab_count(), 1);
+        assert_eq!(saved.windows[0].placement, Placement::Minimized);
+        assert_eq!(saved.windows[0].active_tab, 0);
     }
 
     #[test]

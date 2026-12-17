@@ -70,12 +70,13 @@ impl FakeExplorer {
         }
     }
 
-    pub(crate) fn with_window(
+    pub(crate) fn with_window_placement(
         mut self,
         handle: isize,
         locations: &[&str],
         active: Option<usize>,
         bounds: PixelRect,
+        placement: Placement,
     ) -> Self {
         let window = WindowHandle::new(handle).expect("handle");
         let tabs = locations
@@ -93,13 +94,23 @@ impl FakeExplorer {
         self.windows.push(WindowInfo {
             handle: window,
             bounds,
-            placement: Placement::Normal,
+            placement,
             monitor: None,
             title: "test window".to_owned(),
         });
         self.tabs.insert(handle, tabs);
         self.active.insert(handle, active);
         self
+    }
+
+    pub(crate) fn with_window(
+        self,
+        handle: isize,
+        locations: &[&str],
+        active: Option<usize>,
+        bounds: PixelRect,
+    ) -> Self {
+        self.with_window_placement(handle, locations, active, bounds, Placement::Normal)
     }
 
     /// Adds a window that is listed by `windows()` but already gone for `tabs()`.

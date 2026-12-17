@@ -416,7 +416,7 @@ impl App {
                 menu,
                 enabled(true),
                 MENU_SAVE_PRESET,
-                "Save current as preset",
+                "Save current window as preset",
             );
             append_item(menu, MF_SEPARATOR, 0, "");
             append_item(menu, MF_STRING | MF_GRAYED, 0, "Presets:");
@@ -436,7 +436,7 @@ impl App {
                     );
                     append_item(submenu, enabled(true), base + MENU_PRESET_RENAME, "Rename…");
                     append_item(submenu, enabled(true), base + MENU_PRESET_DELETE, "Delete…");
-                    let label = format!("  {}  ({}w/{}t)", meta.name, meta.windows, meta.tabs);
+                    let label = format!("  {}  ({})", meta.name, preset_brief(meta));
                     append_item(menu, MF_POPUP, submenu.0 as usize, &label);
                 }
             }
@@ -784,9 +784,8 @@ impl App {
             let (text, warning) = match (saved, failure) {
                 (Some(preset), _) => (
                     format!(
-                        "Preset saved: \"{}\" ({} window(s), {} tab(s))",
+                        "Preset saved: \"{}\" ({} tab(s) in one window)",
                         preset.name,
-                        preset.windows.len(),
                         preset.tab_count()
                     ),
                     false,
@@ -828,7 +827,7 @@ impl App {
             action: PaletteCommand::SaveSession,
         });
         commands.push(CommandEntry {
-            label: "Save current as preset".to_owned(),
+            label: "Save current window as preset".to_owned(),
             action: PaletteCommand::SavePreset,
         });
         let presets = FilePresetStore::new(self.paths.clone())
@@ -836,10 +835,7 @@ impl App {
             .unwrap_or_default();
         for meta in &presets {
             commands.push(CommandEntry {
-                label: format!(
-                    "Restore preset: {} ({}w/{}t)",
-                    meta.name, meta.windows, meta.tabs
-                ),
+                label: format!("Restore preset: {} ({})", meta.name, preset_brief(meta)),
                 action: PaletteCommand::RestorePreset {
                     id: meta.id,
                     name: meta.name.clone(),
@@ -1442,6 +1438,16 @@ impl App {
     }
 }
 
+/// Compact preset summary for menus and palette commands: new presets are
+/// single-window, while legacy multi-window presets still show the window count.
+fn preset_brief(meta: &PresetMeta) -> String {
+    if meta.windows == 1 {
+        format!("{}t", meta.tabs)
+    } else {
+        format!("{}w/{}t", meta.windows, meta.tabs)
+    }
+}
+
 /// Builds the auto-generated name for a quick-saved preset from local time.
 fn auto_preset_name() -> String {
     // SAFETY: GetLocalTime has no preconditions and returns the current local time.
@@ -1558,6 +1564,20 @@ mod tests {
         .expect("window");
         SessionSnapshot::new(SessionSource::Auto, vec![window; windows], captured_at)
             .expect("snapshot")
+    }
+
+    #[test]
+    fn preset_brief_omits_window_count_for_single_window_presets() {
+        let meta = |windows, tabs| PresetMeta {
+            id: Uuid::new_v4(),
+            name: "Work".to_owned(),
+            windows,
+            tabs,
+            updated_at: 0,
+        };
+
+        assert_eq!(preset_brief(&meta(1, 5)), "5t");
+        assert_eq!(preset_brief(&meta(2, 5)), "2w/5t");
     }
 
     #[test]

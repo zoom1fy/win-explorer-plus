@@ -479,11 +479,11 @@ mod tests {
                     action: PaletteCommand::RestoreLast,
                 },
                 CommandEntry {
-                    label: "Save current as preset".to_owned(),
+                    label: "Save current window as preset".to_owned(),
                     action: PaletteCommand::SavePreset,
                 },
                 CommandEntry {
-                    label: "Restore preset: Work (2w/5t)".to_owned(),
+                    label: "Restore preset: Work (5t)".to_owned(),
                     action: PaletteCommand::RestorePreset {
                         id: Uuid::from_u128(1),
                         name: "Work".to_owned(),
@@ -566,7 +566,7 @@ mod tests {
         };
         assert_eq!(
             labels("> restore"),
-            vec!["Restore last session", "Restore preset: Work (2w/5t)"]
+            vec!["Restore last session", "Restore preset: Work (5t)"]
         );
         assert_eq!(labels("> rename"), vec!["Rename preset: Work"]);
         assert_eq!(labels("> delete"), vec!["Delete preset: Work"]);
