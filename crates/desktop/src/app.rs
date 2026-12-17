@@ -22,9 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 use wxp_core::{
-    Explorer, PresetError, PresetMeta, PresetService, PresetStore, RestorePolicy, RestoreSink,
-    RestoreWarning, SessionService, SessionSnapshot, SessionSource, SessionStore, TabColor,
-    TabSlot, WindowSnapshot, restore_windows, validate_alias,
+    Explorer, PresetError, PresetMeta, PresetService, PresetStore, RestorePolicy, RestoreReport,
+    RestoreSink, RestoreWarning, SessionService, SessionSnapshot, SessionSource, SessionStore,
+    TabColor, TabSlot, WindowHandle, WindowSnapshot, restore_windows, validate_alias,
 };
 use wxp_explorer::ExplorerClient;
 use wxp_store::{FileAliasStore, FilePresetStore, FileSessionStore, Paths, Settings};
@@ -108,10 +108,22 @@ impl Drop for BusyGuard {
     }
 }
 
-/// Reports restore progress into the shared tray status string.
+/// Reports restore progress into the shared tray status string and refreshes
+/// the tab cache after every step so the tab overlay attaches to a restored
+/// window immediately instead of waiting for the end of the restore.
 struct DesktopSink {
     status: Arc<Mutex<String>>,
     hwnd: isize,
+    client: Arc<ExplorerClient>,
+    tab_index: TabIndex,
+}
+
+impl DesktopSink {
+    fn refresh_cache(&self) {
+        if let Err(error) = refresh_index(self.client.as_ref(), &self.tab_index) {
+            tracing::debug!(%error, "restore: tab index refresh failed");
+        }
+    }
 }
 
 impl RestoreSink for DesktopSink {
@@ -121,6 +133,10 @@ impl RestoreSink for DesktopSink {
             self.hwnd,
             &format!("Restoring: window {}/{}", window + 1, total),
         );
+    }
+
+    fn window_opened(&self, _window: usize, _handle: WindowHandle) {
+        self.refresh_cache();
     }
 
     fn tab_opened(&self, window: usize, tab: usize, total: usize) {
@@ -134,10 +150,15 @@ impl RestoreSink for DesktopSink {
                 total
             ),
         );
+        self.refresh_cache();
     }
 
     fn warning(&self, warning: &RestoreWarning) {
         tracing::warn!(%warning, "restore warning");
+    }
+
+    fn finished(&self, _report: &RestoreReport) {
+        self.refresh_cache();
     }
 }
 
@@ -665,6 +686,7 @@ impl App {
         };
         let client = Arc::clone(&self.client);
         let status = Arc::clone(&self.status);
+        let tab_index = Arc::clone(&self.tab_index);
         let hwnd = self.hwnd_raw();
         let label = label.to_owned();
         let policy = RestorePolicy::default();
@@ -675,6 +697,8 @@ impl App {
             let sink = DesktopSink {
                 status: Arc::clone(&status),
                 hwnd,
+                client: Arc::clone(&client),
+                tab_index,
             };
             let result = restore_windows(client.as_ref(), &windows, &policy, &sink);
             let (text, warning) = match result {

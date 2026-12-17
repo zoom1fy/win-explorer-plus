@@ -257,6 +257,12 @@ impl RestoreSink for RecordingSink {
             .push(format!("window_started {window}/{total}"));
     }
 
+    fn window_opened(&self, window: usize, handle: WindowHandle) {
+        self.events
+            .borrow_mut()
+            .push(format!("window_opened {window}/{handle}"));
+    }
+
     fn tab_opened(&self, window: usize, tab: usize, total: usize) {
         self.events
             .borrow_mut()

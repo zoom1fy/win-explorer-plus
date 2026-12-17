@@ -2,7 +2,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::domain::{
-    Environment, Location, MonitorId, PixelRect, Placement, TabSlot, WindowSnapshot,
+    Environment, Location, MonitorId, PixelRect, Placement, TabSlot, WindowHandle, WindowSnapshot,
 };
 use crate::ports::Explorer;
 
@@ -180,6 +180,9 @@ impl RestoreReport {
 /// Progress callbacks. Every method is optional.
 pub trait RestoreSink {
     fn window_started(&self, _window: usize, _total: usize) {}
+    /// Called as soon as a new Explorer window exists (before bounds and tabs
+    /// are applied), so live UI can attach to it without waiting for the end.
+    fn window_opened(&self, _window: usize, _handle: WindowHandle) {}
     fn tab_opened(&self, _window: usize, _tab: usize, _total: usize) {}
     fn warning(&self, _warning: &RestoreWarning) {}
     fn finished(&self, _report: &RestoreReport) {}
@@ -347,6 +350,7 @@ pub fn restore_windows(
             }
         };
         report.windows_ok += 1;
+        sink.window_opened(window_index, handle);
 
         if policy.restore_bounds {
             if let Some(bounds) = planned.bounds {
@@ -590,6 +594,8 @@ mod tests {
 
         let events = sink.events();
         assert!(events.contains(&"window_started 0/2".to_owned()));
+        assert!(events.contains(&"window_opened 0/0x1000".to_owned()));
+        assert!(events.contains(&"window_opened 1/0x1010".to_owned()));
         assert!(events.contains(&"tab_opened 0/0/2".to_owned()));
         assert!(events.contains(&"finished".to_owned()));
     }
