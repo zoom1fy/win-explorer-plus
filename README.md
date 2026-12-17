@@ -78,8 +78,11 @@ wxp preset alias <name|id> <tab-index> <alias|->   # алиас вкладки; 
   «Save current window as preset» (одно окно со всеми вкладками; имя
   `Preset YYYY-MM-DD HH-MM-SS`), список пресетов (подменю: «Restore», «Rename…»,
   «Delete…»), «Settings…», «Exit»;
-* **левый клик** — окно настроек (галочки «Start with Windows (tray)» и
-  «Autosave the session in the background», кнопки OK / Cancel);
+* **левый клик** — современное окно настроек в стиле палитры (Direct2D/DirectWrite,
+  DWM-фон и скруглённые углы, тёмная/светлая тема): карточки-переключатели
+  «Start with Windows» и «Autosave session», карточка «Data folder» и кнопки
+  Save / Cancel; поддерживаются мышь, `Tab`/`Shift+Tab`, `Space`, `Enter` и `Esc`,
+  окно перетаскивается за заголовок и корректно масштабируется при смене DPI;
 * **палитра (глобальный хоткей `Ctrl+Shift+E`)**: окно `WinExplorer+ Palette`
   поверх всех окон с DWM backdrop, скруглёнными углами, тёмной/светлой темой и
   DPI-масштабированием. В обычном режиме вкладки всех окон Explorer ищутся по

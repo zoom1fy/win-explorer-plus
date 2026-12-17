@@ -10,7 +10,7 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_BACK,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F3, VK_HOME, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_UP,
+    VK_RETURN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
@@ -36,7 +36,7 @@ use crate::messages::{
 };
 use crate::monitor::{MonitorContext, MonitorHandle};
 use crate::palette::Palette;
-use crate::settings_window::SettingsWindow;
+use crate::settings_window::{SettingsAction, SettingsKeyAction, SettingsWindow};
 use crate::status::set_status;
 use crate::tab_index::{
     CommandEntry, PaletteCommand, PaletteData, PaletteItem, TabCache, TabIndex, persist_aliases,
@@ -330,10 +330,6 @@ impl App {
             Arc::clone(&self.overlay_active),
             overlay_hover,
         ));
-    }
-
-    pub fn settings_hwnd(&self) -> Option<HWND> {
-        self.settings_window.as_ref().map(|window| window.hwnd)
     }
 
     /// Stops background threads and removes the tray icon; called on WM_CLOSE
@@ -1406,6 +1402,65 @@ impl App {
     pub fn close_settings_window(&mut self) {
         if let Some(window) = self.settings_window.take() {
             window.destroy();
+        }
+    }
+
+    pub(crate) fn settings_render(&mut self) {
+        if let Some(window) = self.settings_window.as_mut() {
+            window.render();
+        }
+    }
+
+    pub(crate) fn settings_nchittest(&self, screen_x: i32, screen_y: i32) -> isize {
+        self.settings_window
+            .as_ref()
+            .map(|window| window.nc_hit_test(screen_x, screen_y))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn settings_mouse_move(&mut self, x: i32, y: i32) {
+        if let Some(window) = self.settings_window.as_mut() {
+            window.mouse_move(x, y);
+        }
+    }
+
+    pub(crate) fn settings_mouse_leave(&mut self) {
+        if let Some(window) = self.settings_window.as_mut() {
+            window.mouse_leave();
+        }
+    }
+
+    pub(crate) fn settings_click(&mut self, x: i32, y: i32) {
+        let action = self
+            .settings_window
+            .as_mut()
+            .map(|window| window.click(x, y))
+            .unwrap_or(SettingsAction::None);
+        match action {
+            SettingsAction::Save => self.apply_settings_from_window(),
+            SettingsAction::Cancel => self.close_settings_window(),
+            SettingsAction::None => {}
+        }
+    }
+
+    pub(crate) fn settings_key(&mut self, vk: u32) {
+        // SAFETY: GetKeyState reads the calling thread's keyboard state; high bit = pressed.
+        let backwards = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        let action = self
+            .settings_window
+            .as_mut()
+            .map(|window| window.key(vk, backwards))
+            .unwrap_or(SettingsKeyAction::None);
+        match action {
+            SettingsKeyAction::Save => self.apply_settings_from_window(),
+            SettingsKeyAction::Cancel => self.close_settings_window(),
+            SettingsKeyAction::None => {}
+        }
+    }
+
+    pub(crate) fn settings_set_dpi(&mut self, dpi: u32) {
+        if let Some(window) = self.settings_window.as_mut() {
+            window.set_dpi(dpi);
         }
     }
 

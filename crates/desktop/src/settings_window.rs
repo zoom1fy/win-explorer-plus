@@ -1,3 +1,11 @@
+//! Modern custom-drawn settings window.
+//!
+//! The window is a borderless DWM-rounded popup painted with Direct2D and
+//! DirectWrite, matching the palette and tab overlay: two toggle cards
+//! (autostart, autosave), a data-folder card, and Save / Cancel buttons.
+//! Keyboard focus (Tab / Shift+Tab, Space, Enter, Esc) and mouse interaction
+//! are handled directly; there are no native child controls.
+
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -5,45 +13,236 @@ use anyhow::{Context, anyhow};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, CreateFontIndirectW, DEFAULT_GUI_FONT, DeleteObject, GetStockObject,
-    GetSysColorBrush, HFONT, HGDIOBJ,
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject, IDWriteTextFormat,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+    DwmGetColorizationColor, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetSystemMetrics,
-    GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, NONCLIENTMETRICSW, RegisterClassExW,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageW, SetWindowLongPtrW, SystemParametersInfoW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB,
 };
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, IDC_ARROW,
+    LoadCursorW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_POPUP, WS_THICKFRAME,
+};
+use windows::core::{BOOL, PCWSTR};
 
 use crate::app::App;
 use crate::autostart;
+use crate::palette::system_uses_dark_theme;
 use crate::win;
 
 pub const SETTINGS_CLASS: &str = "WxpSettingsWindow";
 pub const SETTINGS_TITLE: &str = "WinExplorer+ Settings";
 
-const BUTTON_OK: usize = 1;
-const BUTTON_CANCEL: usize = 2;
-const CHECK_AUTOSTART: usize = 101;
-const CHECK_AUTOSAVE: usize = 102;
+const WIDTH: f32 = 540.0;
+const HEIGHT: f32 = 492.0;
+const CARD_X: f32 = 24.0;
+const CARD_W: f32 = 492.0;
+const CARD_H: f32 = 78.0;
+const AUTOSTART_Y: f32 = 102.0;
+const AUTOSAVE_Y: f32 = 216.0;
+const DATA_Y: f32 = 314.0;
+const DATA_H: f32 = 84.0;
+const BUTTON_W: f32 = 96.0;
+const BUTTON_H: f32 = 36.0;
+const BUTTON_Y: f32 = 432.0;
+const CLOSE_RECT: RectF = RectF {
+    x: 488.0,
+    y: 18.0,
+    w: 32.0,
+    h: 32.0,
+};
 
-/// The simple settings window: autostart and autosave toggles.
+const GLYPH_CLOSE: char = '\u{E8BB}';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Autostart,
+    Autosave,
+    Save,
+    Cancel,
+}
+
+impl Focus {
+    fn next(self, backwards: bool) -> Self {
+        const ORDER: [Focus; 4] = [
+            Focus::Autostart,
+            Focus::Autosave,
+            Focus::Save,
+            Focus::Cancel,
+        ];
+        let index = ORDER.iter().position(|item| *item == self).unwrap_or(0);
+        let step = if backwards { 3 } else { 1 };
+        ORDER[(index + step) % ORDER.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Autostart,
+    Autosave,
+    Save,
+    Cancel,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl RectF {
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+pub(crate) enum SettingsAction {
+    None,
+    Save,
+    Cancel,
+}
+
+pub(crate) enum SettingsKeyAction {
+    None,
+    Save,
+    Cancel,
+}
+
+struct Formats {
+    title: IDWriteTextFormat,
+    subtitle: IDWriteTextFormat,
+    section: IDWriteTextFormat,
+    card_title: IDWriteTextFormat,
+    card_desc: IDWriteTextFormat,
+    hint: IDWriteTextFormat,
+    button: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
+}
+
+struct Brushes {
+    shape: ID2D1SolidColorBrush,
+    text: ID2D1SolidColorBrush,
+}
+
+struct Theme {
+    text: D2D1_COLOR_F,
+    secondary: D2D1_COLOR_F,
+    hint: D2D1_COLOR_F,
+    card: D2D1_COLOR_F,
+    card_hover: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
+    accent: D2D1_COLOR_F,
+    accent_hover: D2D1_COLOR_F,
+    on_accent: D2D1_COLOR_F,
+    toggle_off: D2D1_COLOR_F,
+    knob_off: D2D1_COLOR_F,
+    button_secondary: D2D1_COLOR_F,
+    button_secondary_hover: D2D1_COLOR_F,
+    close_hover: D2D1_COLOR_F,
+}
+
+impl Theme {
+    fn new(dark: bool, accent: (f32, f32, f32)) -> Self {
+        if dark {
+            Self {
+                text: rgba(1.0, 1.0, 1.0, 0.97),
+                secondary: rgba(1.0, 1.0, 1.0, 0.68),
+                hint: rgba(1.0, 1.0, 1.0, 0.52),
+                card: rgba(1.0, 1.0, 1.0, 0.055),
+                card_hover: rgba(1.0, 1.0, 1.0, 0.09),
+                border: rgba(1.0, 1.0, 1.0, 0.11),
+                accent: rgb(accent.0, accent.1, accent.2),
+                accent_hover: mix(
+                    rgb(accent.0, accent.1, accent.2),
+                    rgba(1.0, 1.0, 1.0, 1.0),
+                    0.12,
+                ),
+                on_accent: rgba(1.0, 1.0, 1.0, 1.0),
+                toggle_off: rgba(1.0, 1.0, 1.0, 0.16),
+                knob_off: rgba(1.0, 1.0, 1.0, 0.78),
+                button_secondary: rgba(1.0, 1.0, 1.0, 0.07),
+                button_secondary_hover: rgba(1.0, 1.0, 1.0, 0.13),
+                close_hover: rgba(0.86, 0.20, 0.20, 0.88),
+            }
+        } else {
+            Self {
+                text: rgba(0.09, 0.09, 0.09, 0.95),
+                secondary: rgba(0.20, 0.20, 0.20, 0.72),
+                hint: rgba(0.22, 0.22, 0.22, 0.58),
+                card: rgba(1.0, 1.0, 1.0, 0.58),
+                card_hover: rgba(1.0, 1.0, 1.0, 0.82),
+                border: rgba(0.0, 0.0, 0.0, 0.09),
+                accent: rgb(accent.0, accent.1, accent.2),
+                accent_hover: mix(
+                    rgb(accent.0, accent.1, accent.2),
+                    rgba(0.0, 0.0, 0.0, 1.0),
+                    0.10,
+                ),
+                on_accent: rgba(1.0, 1.0, 1.0, 1.0),
+                toggle_off: rgba(0.0, 0.0, 0.0, 0.18),
+                knob_off: rgba(1.0, 1.0, 1.0, 0.96),
+                button_secondary: rgba(1.0, 1.0, 1.0, 0.62),
+                button_secondary_hover: rgba(1.0, 1.0, 1.0, 0.86),
+                close_hover: rgba(0.86, 0.20, 0.20, 0.88),
+            }
+        }
+    }
+}
+
+/// Custom borderless settings dialog and its Direct2D resources.
 pub struct SettingsWindow {
     pub hwnd: HWND,
-    autostart_check: HWND,
-    autosave_check: HWND,
-    font: HFONT,
+    factory: ID2D1Factory,
+    write_factory: IDWriteFactory,
+    target: Option<ID2D1HwndRenderTarget>,
+    target_size: (u32, u32),
+    formats: Option<Formats>,
+    brushes: Option<Brushes>,
+    autostart_enabled: bool,
+    autosave_enabled: bool,
+    focus: Focus,
+    hover: Option<Hit>,
+    dark: bool,
+    accent: (f32, f32, f32),
+    scale: f32,
+    tracking_mouse: bool,
+    data_path: String,
 }
 
 impl SettingsWindow {
-    /// Creates (hidden) and populates the settings window.
+    /// Creates the hidden modern settings window.
     ///
     /// `app_ptr` is stored in `GWLP_USERDATA` so the window procedure can call
     /// back into the single `App` owned by `main`.
@@ -52,7 +251,6 @@ impl SettingsWindow {
         let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.context("GetModuleHandleW")?;
         let hinstance = HINSTANCE(module.0);
         let class_name = win::wide(SETTINGS_CLASS);
-
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: Default::default(),
@@ -63,8 +261,7 @@ impl SettingsWindow {
             hIcon: Default::default(),
             // SAFETY: IDC_ARROW is a shared system cursor.
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-            // SAFETY: returns the shared system window brush for the current theme.
-            hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
+            hbrBackground: Default::default(),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             hIconSm: Default::default(),
@@ -76,32 +273,22 @@ impl SettingsWindow {
         }
 
         // SAFETY: reads the system DPI (per-monitor awareness v2 is enabled in main).
-        let dpi = unsafe { GetDpiForSystem() };
-        let scale = move |value: i32| value * dpi as i32 / 96;
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let ex_style = WINDOW_EX_STYLE(0);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: scale(480),
-            bottom: scale(210),
-        };
-        // SAFETY: `rect` is initialized; the call only adjusts its edges.
-        unsafe { AdjustWindowRectEx(&mut rect, style, false, ex_style) }
-            .context("AdjustWindowRectEx")?;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
+        let dpi = unsafe { GetDpiForSystem() }.max(96);
+        let scale = dpi as f32 / 96.0;
+        let width = (WIDTH * scale).round() as i32;
+        let height = (HEIGHT * scale).round() as i32;
         // SAFETY: reads primary screen metrics.
         let (screen_width, screen_height) =
             unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let x = (screen_width - width) / 2;
         let y = (screen_height - height) / 2;
         let title = win::wide(SETTINGS_TITLE);
+        let style = WS_POPUP | WS_THICKFRAME;
 
         // SAFETY: CreateWindowExW creates the window and passes `app_ptr` to WM_NCCREATE.
         let hwnd = unsafe {
             CreateWindowExW(
-                ex_style,
+                WS_EX_APPWINDOW,
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 style,
@@ -117,250 +304,1075 @@ impl SettingsWindow {
         }
         .context("CreateWindowExW(settings)")?;
 
-        match Self::build(hwnd, hinstance, app, &scale) {
-            Ok(window) => Ok(window),
-            Err(error) => {
-                // SAFETY: destroying the window we just created; it is not shown.
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                Err(error)
-            }
-        }
-    }
+        let dark = system_uses_dark_theme();
+        let accent = accent_color();
+        apply_dwm_attributes(hwnd, dark);
 
-    fn build(
-        hwnd: HWND,
-        hinstance: HINSTANCE,
-        app: &App,
-        scale: &impl Fn(i32) -> i32,
-    ) -> anyhow::Result<Self> {
-        let font = create_ui_font();
-
-        let header = Control::static_text(
-            "WinExplorer+ — File Explorer companion",
-            scale(20),
-            scale(18),
-            scale(440),
-            scale(20),
-        );
-        let autostart_control = Control::checkbox(
-            "Start with Windows (tray)",
-            CHECK_AUTOSTART,
-            scale(20),
-            scale(52),
-            scale(440),
-            scale(24),
-        );
-        let autosave_control = Control::checkbox(
-            "Autosave the session in the background",
-            CHECK_AUTOSAVE,
-            scale(20),
-            scale(84),
-            scale(440),
-            scale(24),
-        );
-        let info = Control::static_text(
-            &format!(
-                "Data folder: {}\nPresets and sessions are managed from the tray menu and the wxp CLI.",
-                app.paths.root().display()
-            ),
-            scale(20),
-            scale(120),
-            scale(440),
-            scale(44),
-        );
-        let ok = Control::button(
-            "OK",
-            BUTTON_OK,
-            true,
-            scale(280),
-            scale(162),
-            scale(85),
-            scale(28),
-        );
-        let cancel = Control::button(
-            "Cancel",
-            BUTTON_CANCEL,
-            false,
-            scale(375),
-            scale(162),
-            scale(85),
-            scale(28),
-        );
-
-        let _ = create_control(hwnd, hinstance, font, &header)?;
-        let _ = create_control(hwnd, hinstance, font, &info)?;
-        let autostart_check = create_control(hwnd, hinstance, font, &autostart_control)?;
-        let autosave_check = create_control(hwnd, hinstance, font, &autosave_control)?;
-        let _ = create_control(hwnd, hinstance, font, &ok)?;
-        let _ = create_control(hwnd, hinstance, font, &cancel)?;
-
-        set_checked(autostart_check, autostart::is_enabled());
-        set_checked(autosave_check, app.settings.autosave.enabled);
+        // SAFETY: creates the single-threaded D2D factory; no options are needed.
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .context("D2D1CreateFactory(settings)")?;
+        // SAFETY: creates the shared DirectWrite factory.
+        let write_factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                .context("DWriteCreateFactory(settings)")?;
+        let formats = create_formats(&write_factory, scale).ok();
 
         Ok(Self {
             hwnd,
-            autostart_check,
-            autosave_check,
-            font,
+            factory,
+            write_factory,
+            target: None,
+            target_size: (0, 0),
+            formats,
+            brushes: None,
+            autostart_enabled: autostart::is_enabled(),
+            autosave_enabled: app.settings.autosave.enabled,
+            focus: Focus::Autostart,
+            hover: None,
+            dark,
+            accent,
+            scale,
+            tracking_mouse: false,
+            data_path: app.paths.root().display().to_string(),
         })
     }
 
     pub fn autostart_checked(&self) -> bool {
-        is_checked(self.autostart_check)
+        self.autostart_enabled
     }
 
     pub fn autosave_checked(&self) -> bool {
-        is_checked(self.autosave_check)
+        self.autosave_enabled
     }
 
-    /// Destroys the window and releases the UI font.
-    pub fn destroy(self) {
+    /// Destroys the window and releases Direct2D resources.
+    pub fn destroy(mut self) {
+        self.target = None;
+        self.brushes = None;
         // SAFETY: `self.hwnd` is the window created in `create` and not destroyed yet.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
-            let _ = DeleteObject(HGDIOBJ(self.font.0));
-        }
-    }
-}
-
-struct Control {
-    class: &'static str,
-    text: String,
-    style: WINDOW_STYLE,
-    id: usize,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-impl Control {
-    fn static_text(text: &str, x: i32, y: i32, w: i32, h: i32) -> Self {
-        Self {
-            class: "STATIC",
-            text: text.to_owned(),
-            style: WS_CHILD | WS_VISIBLE,
-            id: 0,
-            x,
-            y,
-            w,
-            h,
         }
     }
 
-    fn checkbox(text: &str, id: usize, x: i32, y: i32, w: i32, h: i32) -> Self {
-        Self {
-            class: "BUTTON",
-            text: text.to_owned(),
-            style: WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            id,
-            x,
-            y,
-            w,
-            h,
-        }
+    fn invalidate(&self) {
+        // SAFETY: asks the system to repaint our own window.
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
-    fn button(text: &str, id: usize, default: bool, x: i32, y: i32, w: i32, h: i32) -> Self {
-        let button_style = if default {
-            BS_DEFPUSHBUTTON
-        } else {
-            BS_PUSHBUTTON
+    fn create_target(&mut self) -> anyhow::Result<()> {
+        let mut rect = RECT::default();
+        // SAFETY: valid window handle and out pointer.
+        unsafe { GetClientRect(self.hwnd, &mut rect) }.context("GetClientRect(settings)")?;
+        let size = D2D_SIZE_U {
+            width: (rect.right - rect.left).max(1) as u32,
+            height: (rect.bottom - rect.top).max(1) as u32,
         };
-        Self {
-            class: "BUTTON",
-            text: text.to_owned(),
-            style: WINDOW_STYLE(button_style as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            id,
-            x,
-            y,
-            w,
-            h,
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: self.hwnd,
+            pixelSize: size,
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        // SAFETY: the window is alive and both property structs are fully initialized.
+        let target = unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }
+            .context("CreateHwndRenderTarget(settings)")?;
+        self.target = Some(target);
+        self.target_size = (size.width, size.height);
+        self.brushes = None;
+        Ok(())
+    }
+
+    /// Paints the window into its client area. Safe to call from WM_PAINT.
+    pub fn render(&mut self) {
+        if let Err(error) = self.render_inner() {
+            tracing::debug!(%error, "settings: render failed; recreating target");
+            self.target = None;
+            self.brushes = None;
+            self.target_size = (0, 0);
+            self.invalidate();
         }
+    }
+
+    fn render_inner(&mut self) -> anyhow::Result<()> {
+        if self.target.is_none() {
+            self.create_target()?;
+        }
+        let Some(target) = self.target.clone() else {
+            return Ok(());
+        };
+        let mut rect = RECT::default();
+        // SAFETY: valid window handle and out pointer.
+        unsafe { GetClientRect(self.hwnd, &mut rect) }.context("GetClientRect(settings)")?;
+        let width = (rect.right - rect.left).max(1) as u32;
+        let height = (rect.bottom - rect.top).max(1) as u32;
+        if (width, height) != self.target_size {
+            let size = D2D_SIZE_U { width, height };
+            // SAFETY: resizes the render target to the current client area.
+            if unsafe { target.Resize(&size) }.is_ok() {
+                self.target_size = (width, height);
+            } else {
+                self.target = None;
+                self.brushes = None;
+                return Ok(());
+            }
+        }
+        if self.formats.is_none() {
+            self.formats = create_formats(&self.write_factory, self.scale).ok();
+        }
+        if self.brushes.is_none() {
+            let base = rgba(1.0, 1.0, 1.0, 1.0);
+            // SAFETY: creates solid brushes on our live render target.
+            let brushes = (|| -> windows::core::Result<Brushes> {
+                Ok(Brushes {
+                    shape: unsafe { target.CreateSolidColorBrush(&base, None) }?,
+                    text: unsafe { target.CreateSolidColorBrush(&base, None) }?,
+                })
+            })();
+            let brushes = brushes?;
+            self.brushes = Some(brushes);
+        }
+        let Some(formats) = self.formats.as_ref() else {
+            return Ok(());
+        };
+        let Some(brushes) = self.brushes.as_ref() else {
+            return Ok(());
+        };
+        let theme = Theme::new(self.dark, self.accent);
+        // SAFETY: BeginDraw/Clear/EndDraw are paired on our own render target.
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+        }
+        let result = self.draw(
+            &target,
+            formats,
+            brushes,
+            &theme,
+            width as f32,
+            height as f32,
+        );
+        // SAFETY: pairs with BeginDraw above.
+        let end = unsafe { target.EndDraw(None, None) };
+        result.and(end).map_err(Into::into)
+    }
+
+    fn draw(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        formats: &Formats,
+        brushes: &Brushes,
+        theme: &Theme,
+        width: f32,
+        height: f32,
+    ) -> windows::core::Result<()> {
+        let scale = self.scale;
+        let card_radius = 10.0 * scale;
+        let outer_radius = 10.0 * scale;
+
+        // Outer window border.
+        stroke_round(
+            target,
+            &brushes.shape,
+            RectF {
+                x: 0.5,
+                y: 0.5,
+                w: width - 1.0,
+                h: height - 1.0,
+            },
+            outer_radius,
+            rgba(theme.text.r, theme.text.g, theme.text.b, 0.12),
+            1.0,
+        );
+
+        // Header badge.
+        let badge = RectF {
+            x: 24.0 * scale,
+            y: 22.0 * scale,
+            w: 36.0 * scale,
+            h: 36.0 * scale,
+        };
+        fill_round(
+            target,
+            &brushes.shape,
+            badge,
+            9.0 * scale,
+            theme.accent,
+            1.0,
+        );
+        set_brush_color(&brushes.text, theme.on_accent);
+        draw_text(
+            target,
+            "W+",
+            &formats.badge,
+            &rect_from(badge),
+            &brushes.text,
+        );
+
+        // Title and subtitle.
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            "Settings",
+            &formats.title,
+            &D2D_RECT_F {
+                left: 72.0 * scale,
+                top: 16.0 * scale,
+                right: width - 64.0 * scale,
+                bottom: 46.0 * scale,
+            },
+            &brushes.text,
+        );
+        set_brush_color(&brushes.text, theme.secondary);
+        draw_text(
+            target,
+            "WinExplorer+ · File Explorer companion",
+            &formats.subtitle,
+            &D2D_RECT_F {
+                left: 72.0 * scale,
+                top: 44.0 * scale,
+                right: width - 64.0 * scale,
+                bottom: 66.0 * scale,
+            },
+            &brushes.text,
+        );
+
+        // Close button.
+        let close = scaled_rect(CLOSE_RECT, scale);
+        if self.hover == Some(Hit::Close) {
+            fill_round(
+                target,
+                &brushes.shape,
+                close,
+                7.0 * scale,
+                theme.close_hover,
+                1.0,
+            );
+        }
+        set_brush_color(&brushes.text, theme.secondary);
+        draw_glyph(
+            target,
+            GLYPH_CLOSE,
+            &formats.icon,
+            &rect_from(close),
+            &brushes.text,
+        );
+
+        // Section labels and cards.
+        self.draw_section(target, formats, brushes, theme, "Startup", 82.0 * scale);
+        self.draw_toggle_card(
+            target,
+            formats,
+            brushes,
+            theme,
+            RectF {
+                x: CARD_X * scale,
+                y: AUTOSTART_Y * scale,
+                w: CARD_W * scale,
+                h: CARD_H * scale,
+            },
+            Hit::Autostart,
+            Focus::Autostart,
+            "Start with Windows",
+            "Launch WinExplorer+ in the tray when you sign in",
+            self.autostart_enabled,
+        );
+        self.draw_section(target, formats, brushes, theme, "Session", 196.0 * scale);
+        self.draw_toggle_card(
+            target,
+            formats,
+            brushes,
+            theme,
+            RectF {
+                x: CARD_X * scale,
+                y: AUTOSAVE_Y * scale,
+                w: CARD_W * scale,
+                h: CARD_H * scale,
+            },
+            Hit::Autosave,
+            Focus::Autosave,
+            "Autosave session",
+            "Remember open Explorer windows and tabs in the background",
+            self.autosave_enabled,
+        );
+
+        // Data folder card.
+        let data = RectF {
+            x: CARD_X * scale,
+            y: DATA_Y * scale,
+            w: CARD_W * scale,
+            h: DATA_H * scale,
+        };
+        fill_round(target, &brushes.shape, data, card_radius, theme.card, 1.0);
+        stroke_round(target, &brushes.shape, data, card_radius, theme.border, 1.0);
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            "Data folder",
+            &formats.card_title,
+            &D2D_RECT_F {
+                left: (CARD_X + 16.0) * scale,
+                top: (DATA_Y + 12.0) * scale,
+                right: (CARD_X + CARD_W - 16.0) * scale,
+                bottom: (DATA_Y + 34.0) * scale,
+            },
+            &brushes.text,
+        );
+        set_brush_color(&brushes.text, theme.secondary);
+        draw_text(
+            target,
+            &self.data_path,
+            &formats.card_desc,
+            &D2D_RECT_F {
+                left: (CARD_X + 16.0) * scale,
+                top: (DATA_Y + 34.0) * scale,
+                right: (CARD_X + CARD_W - 16.0) * scale,
+                bottom: (DATA_Y + 56.0) * scale,
+            },
+            &brushes.text,
+        );
+        set_brush_color(&brushes.text, theme.hint);
+        draw_text(
+            target,
+            "Presets and sessions are managed from the palette and the wxp CLI.",
+            &formats.hint,
+            &D2D_RECT_F {
+                left: (CARD_X + 16.0) * scale,
+                top: (DATA_Y + 56.0) * scale,
+                right: (CARD_X + CARD_W - 16.0) * scale,
+                bottom: (DATA_Y + 76.0) * scale,
+            },
+            &brushes.text,
+        );
+
+        // Footer hint and buttons.
+        set_brush_color(&brushes.text, theme.hint);
+        draw_text(
+            target,
+            "Tab / Space   Enter save   Esc cancel",
+            &formats.hint,
+            &D2D_RECT_F {
+                left: 24.0 * scale,
+                top: 432.0 * scale,
+                right: 300.0 * scale,
+                bottom: 468.0 * scale,
+            },
+            &brushes.text,
+        );
+
+        let cancel = RectF {
+            x: (WIDTH - 24.0 - BUTTON_W * 2.0 - 10.0) * scale,
+            y: BUTTON_Y * scale,
+            w: BUTTON_W * scale,
+            h: BUTTON_H * scale,
+        };
+        let save = RectF {
+            x: (WIDTH - 24.0 - BUTTON_W) * scale,
+            y: BUTTON_Y * scale,
+            w: BUTTON_W * scale,
+            h: BUTTON_H * scale,
+        };
+        let cancel_hover = self.hover == Some(Hit::Cancel) || self.focus == Focus::Cancel;
+        let cancel_fill = if cancel_hover {
+            theme.button_secondary_hover
+        } else {
+            theme.button_secondary
+        };
+        fill_round(
+            target,
+            &brushes.shape,
+            cancel,
+            8.0 * scale,
+            cancel_fill,
+            1.0,
+        );
+        stroke_round(
+            target,
+            &brushes.shape,
+            cancel,
+            8.0 * scale,
+            if self.focus == Focus::Cancel {
+                theme.accent
+            } else {
+                theme.border
+            },
+            if self.focus == Focus::Cancel {
+                1.5
+            } else {
+                1.0
+            },
+        );
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            "Cancel",
+            &formats.button,
+            &rect_from(cancel),
+            &brushes.text,
+        );
+
+        let save_hover = self.hover == Some(Hit::Save) || self.focus == Focus::Save;
+        let save_fill = if save_hover {
+            theme.accent_hover
+        } else {
+            theme.accent
+        };
+        fill_round(target, &brushes.shape, save, 8.0 * scale, save_fill, 1.0);
+        if self.focus == Focus::Save {
+            stroke_round(
+                target,
+                &brushes.shape,
+                save,
+                8.0 * scale,
+                theme.on_accent,
+                1.5,
+            );
+        }
+        set_brush_color(&brushes.text, theme.on_accent);
+        draw_text(
+            target,
+            "Save",
+            &formats.button,
+            &rect_from(save),
+            &brushes.text,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_section(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        formats: &Formats,
+        brushes: &Brushes,
+        theme: &Theme,
+        label: &str,
+        top: f32,
+    ) {
+        set_brush_color(&brushes.text, theme.hint);
+        draw_text(
+            target,
+            label,
+            &formats.section,
+            &D2D_RECT_F {
+                left: CARD_X * self.scale,
+                top,
+                right: (CARD_X + CARD_W) * self.scale,
+                bottom: top + 18.0 * self.scale,
+            },
+            &brushes.text,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_toggle_card(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        formats: &Formats,
+        brushes: &Brushes,
+        theme: &Theme,
+        rect: RectF,
+        hit: Hit,
+        focus: Focus,
+        title: &str,
+        description: &str,
+        enabled: bool,
+    ) {
+        let scale = self.scale;
+        let hovered = self.hover == Some(hit);
+        let focused = self.focus == focus;
+        let fill = if hovered {
+            theme.card_hover
+        } else {
+            theme.card
+        };
+        fill_round(target, &brushes.shape, rect, 10.0 * scale, fill, 1.0);
+        stroke_round(
+            target,
+            &brushes.shape,
+            rect,
+            10.0 * scale,
+            if focused { theme.accent } else { theme.border },
+            if focused { 1.5 } else { 1.0 },
+        );
+
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            title,
+            &formats.card_title,
+            &D2D_RECT_F {
+                left: rect.x + 16.0 * scale,
+                top: rect.y + 16.0 * scale,
+                right: rect.x + rect.w - 76.0 * scale,
+                bottom: rect.y + 40.0 * scale,
+            },
+            &brushes.text,
+        );
+        set_brush_color(&brushes.text, theme.secondary);
+        draw_text(
+            target,
+            description,
+            &formats.card_desc,
+            &D2D_RECT_F {
+                left: rect.x + 16.0 * scale,
+                top: rect.y + 40.0 * scale,
+                right: rect.x + rect.w - 76.0 * scale,
+                bottom: rect.y + 62.0 * scale,
+            },
+            &brushes.text,
+        );
+
+        // Toggle switch.
+        let switch_w = 44.0 * scale;
+        let switch_h = 24.0 * scale;
+        let switch = RectF {
+            x: rect.x + rect.w - 16.0 * scale - switch_w,
+            y: rect.y + (rect.h - switch_h) / 2.0,
+            w: switch_w,
+            h: switch_h,
+        };
+        fill_round(
+            target,
+            &brushes.shape,
+            switch,
+            switch_h / 2.0,
+            if enabled {
+                theme.accent
+            } else {
+                theme.toggle_off
+            },
+            1.0,
+        );
+        let knob_size = 18.0 * scale;
+        let knob_x = if enabled {
+            switch.x + switch.w - knob_size - 3.0 * scale
+        } else {
+            switch.x + 3.0 * scale
+        };
+        let knob = RectF {
+            x: knob_x,
+            y: switch.y + (switch.h - knob_size) / 2.0,
+            w: knob_size,
+            h: knob_size,
+        };
+        fill_round(
+            target,
+            &brushes.shape,
+            knob,
+            knob_size / 2.0,
+            if enabled {
+                theme.on_accent
+            } else {
+                theme.knob_off
+            },
+            1.0,
+        );
+    }
+
+    fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
+        hit_test(x, y, self.scale)
+    }
+
+    pub(crate) fn mouse_move(&mut self, x: i32, y: i32) {
+        let hover = self.hit_at(x, y);
+        if hover != self.hover {
+            self.hover = hover;
+            self.invalidate();
+        }
+        if !self.tracking_mouse {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: registers a one-shot WM_MOUSELEAVE for our window.
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+            self.tracking_mouse = true;
+        }
+    }
+
+    pub(crate) fn mouse_leave(&mut self) {
+        self.tracking_mouse = false;
+        if self.hover.is_some() {
+            self.hover = None;
+            self.invalidate();
+        }
+    }
+
+    pub(crate) fn click(&mut self, x: i32, y: i32) -> SettingsAction {
+        match self.hit_at(x, y) {
+            Some(Hit::Autostart) => {
+                self.autostart_enabled = !self.autostart_enabled;
+                self.focus = Focus::Autostart;
+                self.invalidate();
+                SettingsAction::None
+            }
+            Some(Hit::Autosave) => {
+                self.autosave_enabled = !self.autosave_enabled;
+                self.focus = Focus::Autosave;
+                self.invalidate();
+                SettingsAction::None
+            }
+            Some(Hit::Save) => {
+                self.focus = Focus::Save;
+                self.invalidate();
+                SettingsAction::Save
+            }
+            Some(Hit::Cancel) => SettingsAction::Cancel,
+            Some(Hit::Close) => SettingsAction::Cancel,
+            None => SettingsAction::None,
+        }
+    }
+
+    pub(crate) fn key(&mut self, vk: u32, backwards: bool) -> SettingsKeyAction {
+        if vk == u32::from(VK_ESCAPE.0) {
+            return SettingsKeyAction::Cancel;
+        }
+        if vk == u32::from(VK_RETURN.0) {
+            return SettingsKeyAction::Save;
+        }
+        if vk == u32::from(VK_TAB.0) {
+            self.focus = self.focus.next(backwards);
+            self.invalidate();
+            return SettingsKeyAction::None;
+        }
+        if vk == u32::from(VK_SPACE.0) {
+            match self.focus {
+                Focus::Autostart => {
+                    self.autostart_enabled = !self.autostart_enabled;
+                    self.invalidate();
+                }
+                Focus::Autosave => {
+                    self.autosave_enabled = !self.autosave_enabled;
+                    self.invalidate();
+                }
+                Focus::Save => return SettingsKeyAction::Save,
+                Focus::Cancel => return SettingsKeyAction::Cancel,
+            }
+        }
+        SettingsKeyAction::None
+    }
+
+    pub(crate) fn set_dpi(&mut self, dpi: u32) {
+        let scale = dpi.max(96) as f32 / 96.0;
+        if (scale - self.scale).abs() > 0.001 {
+            self.scale = scale;
+            self.formats = create_formats(&self.write_factory, scale).ok();
+            self.hover = None;
+            self.invalidate();
+        }
+    }
+
+    pub(crate) fn nc_hit_test(&self, screen_x: i32, screen_y: i32) -> isize {
+        let mut rect = RECT::default();
+        // SAFETY: valid window handle and out pointer.
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_err() {
+            return HTCLIENT as isize;
+        }
+        let local_x = (screen_x - rect.left) as f32 / self.scale;
+        let local_y = (screen_y - rect.top) as f32 / self.scale;
+        // Header is draggable except the close button.
+        if local_y < 64.0 && !CLOSE_RECT.contains(local_x, local_y) {
+            return HTCAPTION as isize;
+        }
+        HTCLIENT as isize
     }
 }
 
-fn create_ui_font() -> HFONT {
-    let mut metrics = NONCLIENTMETRICSW {
-        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
-        ..Default::default()
+fn hit_test(x: i32, y: i32, scale: f32) -> Option<Hit> {
+    let scale = scale.max(0.5);
+    let px = x as f32 / scale;
+    let py = y as f32 / scale;
+    if CLOSE_RECT.contains(px, py) {
+        return Some(Hit::Close);
+    }
+    if (RectF {
+        x: CARD_X,
+        y: AUTOSTART_Y,
+        w: CARD_W,
+        h: CARD_H,
+    })
+    .contains(px, py)
+    {
+        return Some(Hit::Autostart);
+    }
+    if (RectF {
+        x: CARD_X,
+        y: AUTOSAVE_Y,
+        w: CARD_W,
+        h: CARD_H,
+    })
+    .contains(px, py)
+    {
+        return Some(Hit::Autosave);
+    }
+    let cancel = RectF {
+        x: WIDTH - 24.0 - BUTTON_W * 2.0 - 10.0,
+        y: BUTTON_Y,
+        w: BUTTON_W,
+        h: BUTTON_H,
     };
-    // SAFETY: SystemParametersInfoW fills `metrics`, whose cbSize matches the struct.
-    let filled = unsafe {
-        SystemParametersInfoW(
-            SPI_GETNONCLIENTMETRICS,
-            metrics.cbSize,
-            Some(&mut metrics as *mut _ as *mut c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
+    if cancel.contains(px, py) {
+        return Some(Hit::Cancel);
     }
-    .is_ok();
-    if filled {
-        // SAFETY: CreateFontIndirectW copies the LOGFONTW out of `metrics`.
-        let font = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
-        if !font.0.is_null() {
-            return font;
+    let save = RectF {
+        x: WIDTH - 24.0 - BUTTON_W,
+        y: BUTTON_Y,
+        w: BUTTON_W,
+        h: BUTTON_H,
+    };
+    if save.contains(px, py) {
+        return Some(Hit::Save);
+    }
+    None
+}
+
+fn scaled_rect(rect: RectF, scale: f32) -> RectF {
+    RectF {
+        x: rect.x * scale,
+        y: rect.y * scale,
+        w: rect.w * scale,
+        h: rect.h * scale,
+    }
+}
+
+fn rect_from(rect: RectF) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: rect.x,
+        top: rect.y,
+        right: rect.x + rect.w,
+        bottom: rect.y + rect.h,
+    }
+}
+
+fn create_formats(factory: &IDWriteFactory, scale: f32) -> anyhow::Result<Formats> {
+    Ok(Formats {
+        title: create_format(
+            factory,
+            "Segoe UI Variable Display",
+            "Segoe UI",
+            26.0 * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        )?,
+        subtitle: create_format(
+            factory,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            12.5 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        )?,
+        section: create_format(
+            factory,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            11.5 * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        )?,
+        card_title: create_format(
+            factory,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            15.0 * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        )?,
+        card_desc: create_format(
+            factory,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            12.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        )?,
+        hint: create_format(
+            factory,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            11.5 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        )?,
+        button: create_format(
+            factory,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            13.0 * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        )?,
+        badge: create_format(
+            factory,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            14.0 * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        )?,
+        icon: create_format(
+            factory,
+            "Segoe Fluent Icons",
+            "Segoe MDL2 Assets",
+            11.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        )?,
+    })
+}
+
+fn create_format(
+    factory: &IDWriteFactory,
+    family: &str,
+    fallback: &str,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    alignment: DWRITE_TEXT_ALIGNMENT,
+    ellipsis: bool,
+) -> anyhow::Result<IDWriteTextFormat> {
+    let locale = win::wide("en-US");
+    let format = match create_format_with_family(factory, family, size, weight, &locale) {
+        Ok(format) => format,
+        Err(_) => create_format_with_family(factory, fallback, size, weight, &locale)?,
+    };
+    // SAFETY: `format` is a live interface; setters copy their arguments.
+    unsafe {
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        format.SetTextAlignment(alignment)?;
+        if ellipsis {
+            let sign: IDWriteInlineObject = factory.CreateEllipsisTrimmingSign(&format)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            format.SetTrimming(&trimming, &sign)?;
         }
     }
-    // SAFETY: DEFAULT_GUI_FONT is a shared stock font object.
-    HFONT(unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0)
+    Ok(format)
 }
 
-fn create_control(
-    parent: HWND,
-    hinstance: HINSTANCE,
-    font: HFONT,
-    spec: &Control,
-) -> anyhow::Result<HWND> {
-    let class = win::wide(spec.class);
-    let text = win::wide(&spec.text);
-    // SAFETY: CreateWindowExW creates a child control of `parent`; the UTF-16 buffers
-    // outlive the call and the control id is passed through the HMENU parameter.
-    let control = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(class.as_ptr()),
-            PCWSTR(text.as_ptr()),
-            spec.style,
-            spec.x,
-            spec.y,
-            spec.w,
-            spec.h,
-            Some(parent),
-            Some(HMENU(spec.id as *mut c_void)),
-            Some(hinstance),
-            None,
+fn create_format_with_family(
+    factory: &IDWriteFactory,
+    family: &str,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    locale: &[u16],
+) -> windows::core::Result<IDWriteTextFormat> {
+    let family = win::wide(family);
+    // SAFETY: the wide strings outlive the call; the factory creates a new format object.
+    unsafe {
+        factory.CreateTextFormat(
+            PCWSTR(family.as_ptr()),
+            None::<&IDWriteFontCollection>,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            PCWSTR(locale.as_ptr()),
         )
     }
-    .with_context(|| format!("create control {}", spec.class))?;
-    // SAFETY: attaches the UI font to the freshly created child control.
+}
+
+fn draw_text(
+    target: &ID2D1HwndRenderTarget,
+    text: &str,
+    format: &IDWriteTextFormat,
+    rect: &D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let mut stack = [0u16; 128];
+    let heap;
+    let buffer: &[u16] = if text.len() <= stack.len() {
+        let mut len = 0;
+        for (slot, unit) in stack.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+            len += 1;
+        }
+        &stack[..len]
+    } else {
+        heap = text.encode_utf16().collect::<Vec<u16>>();
+        &heap
+    };
+    // SAFETY: all references are valid for the call; DrawText draws synchronously.
     unsafe {
-        SendMessageW(
-            control,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
+        target.DrawText(
+            buffer,
+            format,
+            rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
         );
     }
-    Ok(control)
 }
 
-fn is_checked(control: HWND) -> bool {
-    // SAFETY: BM_GETCHECK only reads the button state.
-    unsafe { SendMessageW(control, BM_GETCHECK, None, None).0 == 1 }
-}
-
-fn set_checked(control: HWND, checked: bool) {
-    // SAFETY: BM_SETCHECK only updates the button state (1 = BST_CHECKED).
+fn draw_glyph(
+    target: &ID2D1HwndRenderTarget,
+    glyph: char,
+    format: &IDWriteTextFormat,
+    rect: &D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let mut buffer = [0u16; 2];
+    let encoded = glyph.encode_utf16(&mut buffer);
+    // SAFETY: all references are valid for the call; DrawText draws synchronously.
     unsafe {
-        SendMessageW(
-            control,
-            BM_SETCHECK,
-            Some(WPARAM(usize::from(checked))),
-            None,
+        target.DrawText(
+            encoded,
+            format,
+            rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
         );
+    }
+}
+
+fn fill_round(
+    target: &ID2D1HwndRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    rect: RectF,
+    radius: f32,
+    color: D2D1_COLOR_F,
+    opacity: f32,
+) {
+    set_brush_color(brush, color);
+    set_brush_opacity(brush, opacity);
+    let rounded = D2D1_ROUNDED_RECT {
+        rect: rect_from(rect),
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: brush and render target belong to this render pass.
+    unsafe {
+        target.FillRoundedRectangle(&rounded, brush);
+    }
+}
+
+fn stroke_round(
+    target: &ID2D1HwndRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    rect: RectF,
+    radius: f32,
+    color: D2D1_COLOR_F,
+    stroke_width: f32,
+) {
+    set_brush_color(brush, color);
+    set_brush_opacity(brush, 1.0);
+    let rounded = D2D1_ROUNDED_RECT {
+        rect: rect_from(rect),
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: brush and render target belong to this render pass.
+    unsafe {
+        target.DrawRoundedRectangle(&rounded, brush, stroke_width, None::<&ID2D1StrokeStyle>);
+    }
+}
+
+fn set_brush_color(brush: &ID2D1SolidColorBrush, color: D2D1_COLOR_F) {
+    // SAFETY: `color` is a valid stack value copied by Direct2D.
+    unsafe {
+        brush.SetColor(&color);
+    }
+}
+
+fn set_brush_opacity(brush: &ID2D1SolidColorBrush, opacity: f32) {
+    // SAFETY: adjusts our private brush only.
+    unsafe {
+        brush.SetOpacity(opacity.clamp(0.0, 1.0));
+    }
+}
+
+fn apply_dwm_attributes(hwnd: HWND, dark: bool) {
+    // SAFETY: all pointers refer to initialized values valid for the calls.
+    unsafe {
+        let backdrop = DWMSBT_TRANSIENTWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const c_void,
+            size_of_val(&backdrop) as u32,
+        );
+        let dark_flag: i32 = i32::from(dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_flag as *const _ as *const c_void,
+            size_of_val(&dark_flag) as u32,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            size_of_val(&corner) as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+fn accent_color() -> (f32, f32, f32) {
+    let mut colorization = 0u32;
+    let mut opaque_blend = BOOL::default();
+    // SAFETY: both out pointers are valid.
+    let ok = unsafe { DwmGetColorizationColor(&mut colorization, &mut opaque_blend) }.is_ok();
+    if ok {
+        let red = ((colorization >> 16) & 0xFF) as f32 / 255.0;
+        let green = ((colorization >> 8) & 0xFF) as f32 / 255.0;
+        let blue = (colorization & 0xFF) as f32 / 255.0;
+        (red, green, blue)
+    } else {
+        (0.0, 0.47, 0.83)
+    }
+}
+
+fn rgb(r: f32, g: f32, b: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a: 1.0 }
+}
+
+fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+fn mix(from: D2D1_COLOR_F, to: D2D1_COLOR_F, factor: f32) -> D2D1_COLOR_F {
+    let factor = factor.clamp(0.0, 1.0);
+    D2D1_COLOR_F {
+        r: from.r + (to.r - from.r) * factor,
+        g: from.g + (to.g - from.g) * factor,
+        b: from.b + (to.b - from.b) * factor,
+        a: from.a + (to.a - from.a) * factor,
     }
 }
 
@@ -370,6 +1382,12 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        return LRESULT(0);
+    }
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
     if msg == WM_NCCREATE {
         let create = lparam.0 as *const CREATESTRUCTW;
         if !create.is_null() {
@@ -393,24 +1411,118 @@ unsafe extern "system" fn settings_wnd_proc(
     let app = unsafe { &mut *app_ptr };
 
     match msg {
-        WM_COMMAND => {
-            let id = wparam.0 & 0xFFFF;
-            if id == BUTTON_OK {
-                app.apply_settings_from_window();
-            } else if id == BUTTON_CANCEL {
-                app.close_settings_window();
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            // SAFETY: BeginPaint/EndPaint bracket our Direct2D drawing for this window.
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut paint);
+            }
+            app.settings_render();
+            // SAFETY: pairs with BeginPaint above.
+            unsafe {
+                let _ = EndPaint(hwnd, &paint);
             }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => {
-            // Paint static labels with the window background.
-            // SAFETY: returns the shared system brush for COLOR_WINDOW.
-            LRESULT(unsafe { GetSysColorBrush(COLOR_WINDOW) }.0 as isize)
+        WM_NCHITTEST => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            LRESULT(app.settings_nchittest(x, y))
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.settings_mouse_move(x, y);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            app.settings_mouse_leave();
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.settings_click(x, y);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            app.settings_key(wparam.0 as u32);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                // SAFETY: Windows passes a valid suggested window rect for the new DPI.
+                let rect = unsafe { *suggested };
+                // SAFETY: moves our own window to the suggested DPI-scaled rect.
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            app.settings_set_dpi(dpi);
+            LRESULT(0)
         }
         WM_CLOSE => {
             app.close_settings_window();
             LRESULT(0)
         }
+        // SAFETY: default handling for all other messages.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_cycles_through_controls_in_both_directions() {
+        let mut focus = Focus::Autostart;
+        for expected in [
+            Focus::Autosave,
+            Focus::Save,
+            Focus::Cancel,
+            Focus::Autostart,
+        ] {
+            focus = focus.next(false);
+            assert_eq!(focus, expected);
+        }
+        for expected in [
+            Focus::Cancel,
+            Focus::Save,
+            Focus::Autosave,
+            Focus::Autostart,
+        ] {
+            focus = focus.next(true);
+            assert_eq!(focus, expected);
+        }
+    }
+
+    #[test]
+    fn hit_test_matches_cards_buttons_and_close_across_dpi_scales() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let at = |x: f32, y: f32| {
+                hit_test(
+                    (x * scale).round() as i32,
+                    (y * scale).round() as i32,
+                    scale,
+                )
+            };
+            assert_eq!(at(100.0, 120.0), Some(Hit::Autostart));
+            assert_eq!(at(100.0, 250.0), Some(Hit::Autosave));
+            assert_eq!(at(360.0, 450.0), Some(Hit::Cancel));
+            assert_eq!(at(470.0, 450.0), Some(Hit::Save));
+            assert_eq!(at(504.0, 34.0), Some(Hit::Close));
+            assert_eq!(at(10.0, 10.0), None);
+        }
     }
 }

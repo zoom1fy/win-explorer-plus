@@ -15,10 +15,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, HWND_BROADCAST,
-    IsDialogMessageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, HWND_BROADCAST, MB_ICONERROR,
+    MB_OK, MSG, MessageBoxW, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 use wxp_store::Paths;
@@ -178,19 +177,11 @@ fn run() -> anyhow::Result<()> {
             break;
         }
 
-        // Let the settings window handle Tab/Enter/Esc like a dialog.
-        // SAFETY: app_ptr is valid until the loop exits; the settings handle, if any, is alive.
-        let settings_hwnd = unsafe { (*app_ptr).settings_hwnd() };
-        let handled = match settings_hwnd {
-            Some(settings_hwnd) => unsafe { IsDialogMessageW(settings_hwnd, &message).as_bool() },
-            None => false,
-        };
-        if !handled {
-            // SAFETY: `message` was filled by GetMessageW.
-            unsafe {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+        // SAFETY: `message` was filled by GetMessageW. The custom settings window
+        // handles Tab/Enter/Esc itself in its window procedure.
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
     }
 

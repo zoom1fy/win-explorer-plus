@@ -549,7 +549,8 @@ crates/desktop/src/
 ├─ folder_icon.rs     // нативная иконка папки Windows (`SIID_FOLDER`) → premultiplied BGRA
 ├─ tab_colors.rs      // RGB-палитра 8 цветов вкладок и дефолтный цвет папки
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
-├─ settings_window.rs // простое Win32-окно настроек (чекбоксы autostart/autosave, OK/Cancel)
+├─ settings_window.rs // кастомное Direct2D/DirectWrite-окно настроек: карточки-переключатели,
+│                     // Data folder, Save/Cancel, темы, DWM backdrop, клавиатура
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
 ├─ status.rs          // потокобезопасная строка статуса + PostMessage(WM_APP_STATUS)
 ├─ messages.rs        // WM_APP_* идентификаторы
@@ -567,6 +568,15 @@ crates/desktop/src/
   `startup.prompt_restore`; значения клампятся (`MIN_POLL_INTERVAL_MS`..`MAX_INTERVAL_MS`),
   битый JSON уходит в `corrupt/` и заменяется дефолтами. Галочка autostart читает/пишет
   реестр, а не `settings.json`.
+* Окно настроек (`settings_window.rs`): безрамочный `WS_POPUP | WS_THICKFRAME`
+  с DWM `DWMSBT_TRANSIENTWINDOW`, `DWMWCP_ROUND`, `DwmExtendFrameIntoClientArea` и
+  прозрачным Direct2D clear; контент рисуется Direct2D/DirectWrite (Segoe UI Variable
+  с fallback) — карточки-переключатели autostart/autosave, карточка Data folder,
+  подсказка хоткеев и кнопки Cancel/Save; состояния наведения/фокуса и hit-testing
+  считаются в DIP и масштабируются по DPI (`WM_DPICHANGED`), заголовок перетаскивает
+  окно (`WM_NCHITTEST=HTCAPTION`), `Tab`/`Shift+Tab`/`Space`/`Enter`/`Esc`
+  обрабатываются в `settings_wnd_proc` (поэтому `IsDialogMessageW` в главном цикле
+  больше не нужен).
 * Палитра (`palette.rs`, `tab_index.rs`): скрытое `WS_POPUP`-окно
   (`WxpPaletteWindow`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `WM_NCCALCSIZE` без рамки,
   `WM_NCHITTEST=HTCLIENT`); по `Ctrl+Shift+E` (`RegisterHotKey` на окне трея) или
