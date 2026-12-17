@@ -48,8 +48,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -519,6 +519,7 @@ struct OverlayWindow {
     last_pointer: Option<(i32, i32)>,
     tracking_mouse: bool,
     owned_by_target: bool,
+    transitions_forced: bool,
     pending_add: bool,
     formats: Option<OverlayFormats>,
     folder_bitmaps: Option<FolderBitmaps>,
@@ -532,6 +533,10 @@ impl Drop for OverlayWindow {
         // SAFETY: `hwnd` belongs to this thread; an owned window may already
         // have been destroyed by Windows when its Explorer owner closed.
         unsafe {
+            if self.transitions_forced && IsWindow(Some(self.target)).as_bool() {
+                restore_target_transitions(self.target);
+                self.transitions_forced = false;
+            }
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -580,6 +585,7 @@ impl OverlayWindow {
             last_pointer: None,
             tracking_mouse: false,
             owned_by_target: false,
+            transitions_forced: false,
             pending_add: false,
             formats: None,
             folder_bitmaps: None,
@@ -2146,11 +2152,22 @@ impl OverlayApp {
         let mut overlay = OverlayWindow::new(hwnd, target);
         overlay.dark = dark;
         overlay.owned_by_target = applied;
+        // Windows hides an owned popup immediately when its owner minimizes,
+        // and DWM only animates the native Explorer frame — revealing the
+        // native tab strip during the minimize/restore animation. Forcing
+        // transitions off for the owner makes minimize/restore instant instead.
+        let transitions_forced = disable_target_transitions(target);
+        overlay.transitions_forced = transitions_forced;
         if !applied {
             tracing::debug!(window = %window, "tab overlay: owner assignment unavailable, using Z-order fallback");
         }
         self.windows.insert(window.get(), overlay);
-        tracing::debug!(window = %window, owned = applied, "tab overlay: created");
+        tracing::debug!(
+            window = %window,
+            owned = applied,
+            transitions_forced,
+            "tab overlay: created"
+        );
         Ok(())
     }
 
@@ -2613,6 +2630,52 @@ fn run(
     }
     // Destroying the map destroys all overlay windows while `app` is still alive.
     app.windows.clear();
+}
+
+fn disable_target_transitions(target: HWND) -> bool {
+    let mut current = 0i32;
+    // SAFETY: `current` is a valid 4-byte output buffer for our live target window.
+    let known = unsafe {
+        DwmGetWindowAttribute(
+            target,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&mut current as *mut i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        )
+    }
+    .is_ok();
+    if known && current != 0 {
+        // Already disabled by someone else; don't take ownership of restoring it.
+        return false;
+    }
+    let disabled: i32 = 1;
+    // SAFETY: `disabled` is a valid BOOL-sized value for the live target window.
+    let set = unsafe {
+        DwmSetWindowAttribute(
+            target,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        )
+    }
+    .is_ok();
+    if !set {
+        tracing::debug!("tab overlay: cannot disable DWM transitions for target");
+    }
+    set
+}
+
+fn restore_target_transitions(target: HWND) {
+    let enabled: i32 = 0;
+    // SAFETY: `enabled` is a valid BOOL-sized value for the live target window.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            target,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&enabled as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        )
+    };
 }
 
 fn apply_dwm_attributes(hwnd: HWND, dark: bool) {
