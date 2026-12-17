@@ -61,6 +61,7 @@ use crate::messages::WM_APP_PALETTE_REFRESH;
 use crate::tab_colors::color_rgb;
 use crate::tab_index::{PaletteData, PaletteItem, filter_items};
 use crate::win;
+use uuid::Uuid;
 use wxp_core::{Location, WindowHandle};
 
 pub(crate) const PALETTE_CLASS: &str = "WxpPaletteWindow";
@@ -84,10 +85,13 @@ const HINT_TABS: &str =
     "↑↓ move   Enter open   Ctrl+Del close   Ctrl+S preset   F2 alias   F3 color   Esc close";
 const HINT_COMMANDS: &str = "↑↓ move    Enter run    Esc close";
 const HINT_ALIAS: &str = "Enter save alias    Esc cancel    empty clears alias";
+const HINT_PRESET_RENAME: &str = "Enter save name    Esc cancel";
 const PLACEHOLDER_TABS: &str = "Search tabs or type > for commands";
 const PLACEHOLDER_ALIAS: &str = "New alias (empty clears)";
+const PLACEHOLDER_PRESET_NAME: &str = "New preset name";
 const EMPTY_TABS: &str = "No Explorer tabs found";
 const EMPTY_COMMANDS: &str = "No matching commands";
+const EMPTY_PRESET_RENAME: &str = "Type a new preset name";
 
 /// Logical-to-physical layout for the current window size and item count.
 #[derive(Clone, Copy, Debug, Default)]
@@ -171,11 +175,21 @@ impl Theme {
     }
 }
 
-/// State kept while the user edits an alias in place of the search query.
-struct AliasEdit {
-    window: WindowHandle,
-    tab_index: u32,
-    location: Location,
+enum EditMode {
+    Alias {
+        window: WindowHandle,
+        tab_index: u32,
+        location: Location,
+    },
+    PresetRename {
+        id: Uuid,
+    },
+}
+
+/// State kept while the user edits an alias or a preset name in place of the
+/// search query.
+struct EditState {
+    mode: EditMode,
     saved_query: String,
     saved_selected: usize,
     saved_scroll: usize,
@@ -200,7 +214,7 @@ pub(crate) struct Palette {
     data: PaletteData,
     items: Vec<PaletteItem>,
     query: String,
-    edit: Option<AliasEdit>,
+    edit: Option<EditState>,
     open: bool,
     active: bool,
     selected: usize,
@@ -327,8 +341,22 @@ impl Palette {
         self.metrics.rows_visible
     }
 
-    pub fn is_editing_alias(&self) -> bool {
+    pub fn is_editing(&self) -> bool {
         self.edit.is_some()
+    }
+
+    pub fn is_editing_alias(&self) -> bool {
+        matches!(
+            self.edit.as_ref().map(|edit| &edit.mode),
+            Some(EditMode::Alias { .. })
+        )
+    }
+
+    pub fn is_editing_preset(&self) -> bool {
+        matches!(
+            self.edit.as_ref().map(|edit| &edit.mode),
+            Some(EditMode::PresetRename { .. })
+        )
     }
 
     /// Enters inline alias editing for the selected tab. Returns `false` when
@@ -340,10 +368,12 @@ impl Palette {
         let Some(PaletteItem::Tab(tab)) = self.selected_item().cloned() else {
             return false;
         };
-        self.edit = Some(AliasEdit {
-            window: tab.window,
-            tab_index: tab.tab_index,
-            location: tab.location,
+        self.edit = Some(EditState {
+            mode: EditMode::Alias {
+                window: tab.window,
+                tab_index: tab.tab_index,
+                location: tab.location,
+            },
             saved_query: std::mem::take(&mut self.query),
             saved_selected: self.selected,
             saved_scroll: self.scroll,
@@ -354,23 +384,68 @@ impl Palette {
         true
     }
 
+    /// Switches an open palette to inline preset renaming: the search field
+    /// holds the current preset name and the result list collapses to a hint.
+    pub fn begin_preset_rename(&mut self, id: Uuid, current_name: &str) {
+        if !self.open || self.edit.is_some() {
+            return;
+        }
+        self.edit = Some(EditState {
+            mode: EditMode::PresetRename { id },
+            saved_query: std::mem::take(&mut self.query),
+            saved_selected: self.selected,
+            saved_scroll: self.scroll,
+        });
+        self.query = current_name.to_owned();
+        self.items.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.caret_visible = true;
+        self.sync_size();
+        self.invalidate();
+    }
+
+    /// Returns the preset id and trimmed input while renaming a preset.
+    pub fn preset_rename_request(&self) -> Option<(Uuid, String)> {
+        let edit = self.edit.as_ref()?;
+        let EditMode::PresetRename { id } = edit.mode else {
+            return None;
+        };
+        Some((id, self.query.trim().to_owned()))
+    }
+
     /// Leaves alias editing without changing the query or selection.
     pub fn cancel_alias_edit(&mut self) {
-        if let Some(edit) = self.edit.take() {
-            self.query = edit.saved_query;
-            self.selected = edit.saved_selected.min(self.items.len().saturating_sub(1));
-            self.scroll = edit.saved_scroll;
-            self.clamp_scroll();
-            self.caret_visible = true;
-            self.invalidate();
+        if !self.is_editing_alias() {
+            return;
         }
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        self.query = edit.saved_query;
+        self.selected = edit.saved_selected.min(self.items.len().saturating_sub(1));
+        self.scroll = edit.saved_scroll;
+        self.clamp_scroll();
+        self.caret_visible = true;
+        self.invalidate();
     }
 
     /// Finishes alias editing and returns the requested tab and raw alias
     /// text (trimmed; empty means "clear"). The previous query and selection
     /// are restored; the caller validates and applies the alias.
     pub fn commit_alias_edit(&mut self) -> Option<AliasEditRequest> {
+        if !self.is_editing_alias() {
+            return None;
+        }
         let edit = self.edit.take()?;
+        let EditMode::Alias {
+            window,
+            tab_index,
+            location,
+        } = edit.mode
+        else {
+            return None;
+        };
         let raw_alias = self.query.trim().to_owned();
         self.query = edit.saved_query;
         self.selected = edit.saved_selected.min(self.items.len().saturating_sub(1));
@@ -379,9 +454,9 @@ impl Palette {
         self.caret_visible = true;
         self.invalidate();
         Some(AliasEditRequest {
-            window: edit.window,
-            tab_index: edit.tab_index,
-            location: edit.location,
+            window,
+            tab_index,
+            location,
             raw_alias,
         })
     }
@@ -791,6 +866,7 @@ impl Palette {
             bottom: search_h,
         };
         let editing = self.edit.is_some();
+        let preset_rename = self.is_editing_preset();
         let command_mode = !editing && self.query.starts_with('>');
         let query_text_width = if self.query.is_empty() {
             0.0
@@ -803,7 +879,9 @@ impl Palette {
         let mut query_draw_rect = query_rect;
         query_draw_rect.left -= query_overflow;
         if self.query.is_empty() {
-            let placeholder = if editing {
+            let placeholder = if preset_rename {
+                PLACEHOLDER_PRESET_NAME
+            } else if editing {
                 PLACEHOLDER_ALIAS
             } else {
                 PLACEHOLDER_TABS
@@ -871,7 +949,9 @@ impl Palette {
         let row_h = m.row_h as f32;
         let list_top = m.list_top as f32;
         if self.items.is_empty() {
-            let message = if command_mode {
+            let message = if preset_rename {
+                EMPTY_PRESET_RENAME
+            } else if command_mode {
                 EMPTY_COMMANDS
             } else {
                 EMPTY_TABS
@@ -1058,7 +1138,9 @@ impl Palette {
                 &separator_brush,
             );
         }
-        let hint = if editing {
+        let hint = if preset_rename {
+            HINT_PRESET_RENAME
+        } else if editing {
             HINT_ALIAS
         } else if command_mode {
             HINT_COMMANDS

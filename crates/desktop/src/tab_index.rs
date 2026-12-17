@@ -43,6 +43,8 @@ pub(crate) enum PaletteCommand {
     SaveSession,
     SavePreset,
     RestorePreset { id: Uuid, name: String },
+    RenamePreset { id: Uuid, name: String },
+    DeletePreset { id: Uuid, name: String },
     OpenSettings,
 }
 
@@ -487,6 +489,20 @@ mod tests {
                         name: "Work".to_owned(),
                     },
                 },
+                CommandEntry {
+                    label: "Rename preset: Work".to_owned(),
+                    action: PaletteCommand::RenamePreset {
+                        id: Uuid::from_u128(1),
+                        name: "Work".to_owned(),
+                    },
+                },
+                CommandEntry {
+                    label: "Delete preset: Work".to_owned(),
+                    action: PaletteCommand::DeletePreset {
+                        id: Uuid::from_u128(1),
+                        name: "Work".to_owned(),
+                    },
+                },
             ],
         }
     }
@@ -532,25 +548,28 @@ mod tests {
     #[test]
     fn greater_than_switches_to_command_mode() {
         let items = filter_items(&data(), ">");
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 5);
         assert!(
             items
                 .iter()
                 .all(|item| matches!(item, PaletteItem::Command(_)))
         );
 
-        let items = filter_items(&data(), "> restore");
-        let labels: Vec<&str> = items
-            .iter()
-            .filter_map(|item| match item {
-                PaletteItem::Command(command) => Some(command.label.as_str()),
-                PaletteItem::Tab(_) => None,
-            })
-            .collect();
+        let labels = |query: &str| -> Vec<String> {
+            filter_items(&data(), query)
+                .into_iter()
+                .filter_map(|item| match item {
+                    PaletteItem::Command(command) => Some(command.label),
+                    PaletteItem::Tab(_) => None,
+                })
+                .collect()
+        };
         assert_eq!(
-            labels,
+            labels("> restore"),
             vec!["Restore last session", "Restore preset: Work (2w/5t)"]
         );
+        assert_eq!(labels("> rename"), vec!["Rename preset: Work"]);
+        assert_eq!(labels("> delete"), vec!["Delete preset: Work"]);
 
         assert!(filter_items(&data(), "> windows").is_empty());
     }

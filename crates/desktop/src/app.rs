@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use uuid::Uuid;
+
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -13,16 +15,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
     GetCursorPos, GetWindowLongPtrW, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, MB_YESNO, MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING, MessageBoxW,
-    PostMessageW, PostQuitMessage, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    MB_TOPMOST, MB_YESNO, MENU_ITEM_FLAGS, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MessageBoxW, PostMessageW, PostQuitMessage, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 use windows::core::PCWSTR;
 use wxp_core::{
-    Explorer, PresetError, PresetService, PresetStore, RestorePolicy, RestoreSink, RestoreWarning,
-    SessionService, SessionSnapshot, SessionSource, SessionStore, TabColor, TabSlot,
-    WindowSnapshot, restore_windows, validate_alias,
+    Explorer, PresetError, PresetMeta, PresetService, PresetStore, RestorePolicy, RestoreSink,
+    RestoreWarning, SessionService, SessionSnapshot, SessionSource, SessionStore, TabColor,
+    TabSlot, WindowSnapshot, restore_windows, validate_alias,
 };
 use wxp_explorer::ExplorerClient;
 use wxp_store::{FileAliasStore, FilePresetStore, FileSessionStore, Paths, Settings};
@@ -51,6 +53,10 @@ const MENU_SAVE_PRESET: usize = 1003;
 const MENU_SETTINGS: usize = 1004;
 const MENU_EXIT: usize = 1005;
 const MENU_PRESET_BASE: usize = 2000;
+const MENU_PRESET_ACTIONS: usize = 3;
+const MENU_PRESET_RESTORE: usize = 0;
+const MENU_PRESET_RENAME: usize = 1;
+const MENU_PRESET_DELETE: usize = 2;
 const HOTKEY_ID: i32 = 1;
 
 const APP_TITLE: &str = "WinExplorer+";
@@ -418,8 +424,20 @@ impl App {
                 append_item(menu, MF_STRING | MF_GRAYED, 0, "  (none)");
             } else {
                 for (index, meta) in presets.iter().enumerate() {
+                    let Ok(submenu) = CreatePopupMenu() else {
+                        continue;
+                    };
+                    let base = MENU_PRESET_BASE + index * MENU_PRESET_ACTIONS;
+                    append_item(
+                        submenu,
+                        enabled(true),
+                        base + MENU_PRESET_RESTORE,
+                        "Restore",
+                    );
+                    append_item(submenu, enabled(true), base + MENU_PRESET_RENAME, "Rename…");
+                    append_item(submenu, enabled(true), base + MENU_PRESET_DELETE, "Delete…");
                     let label = format!("  {}  ({}w/{}t)", meta.name, meta.windows, meta.tabs);
-                    append_item(menu, enabled(true), MENU_PRESET_BASE + index, &label);
+                    append_item(menu, MF_POPUP, submenu.0 as usize, &label);
                 }
             }
             append_item(menu, MF_SEPARATOR, 0, "");
@@ -453,7 +471,16 @@ impl App {
                 // SAFETY: posting WM_CLOSE to our own tray window; handled by tray_wnd_proc.
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
-            id if id >= MENU_PRESET_BASE => self.restore_preset(id - MENU_PRESET_BASE),
+            id if id >= MENU_PRESET_BASE => {
+                let offset = id - MENU_PRESET_BASE;
+                let index = offset / MENU_PRESET_ACTIONS;
+                match offset % MENU_PRESET_ACTIONS {
+                    MENU_PRESET_RESTORE => self.restore_preset(index),
+                    MENU_PRESET_RENAME => self.rename_preset_at(index),
+                    MENU_PRESET_DELETE => self.delete_preset_at(index),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -475,7 +502,7 @@ impl App {
         }
     }
 
-    fn restore_preset(&mut self, index: usize) {
+    fn preset_meta_at(&self, index: usize) -> Option<PresetMeta> {
         let store = FilePresetStore::new(self.paths.clone());
         let metas = match store.list() {
             Ok(metas) => metas,
@@ -483,14 +510,22 @@ impl App {
                 tracing::warn!(%error, "failed to list presets");
                 self.tray
                     .notify(APP_TITLE, &format!("Could not list presets: {error}"), true);
-                return;
+                return None;
             }
         };
-        let Some(meta) = metas.get(index) else {
+        let meta = metas.get(index).cloned();
+        if meta.is_none() {
             self.tray
                 .notify(APP_TITLE, "The preset no longer exists.", true);
+        }
+        meta
+    }
+
+    fn restore_preset(&mut self, index: usize) {
+        let Some(meta) = self.preset_meta_at(index) else {
             return;
         };
+        let store = FilePresetStore::new(self.paths.clone());
         match store.load(meta.id) {
             Ok(Some(preset)) => {
                 self.start_restore(preset.windows, &format!("Preset \"{}\"", meta.name));
@@ -507,6 +542,118 @@ impl App {
                 );
             }
         }
+    }
+
+    fn rename_preset_at(&mut self, index: usize) {
+        let Some(meta) = self.preset_meta_at(index) else {
+            return;
+        };
+        self.open_preset_rename(meta.id, &meta.name);
+    }
+
+    fn delete_preset_at(&mut self, index: usize) {
+        let Some(meta) = self.preset_meta_at(index) else {
+            return;
+        };
+        self.delete_preset(meta.id, &meta.name);
+    }
+
+    pub(crate) fn open_preset_rename(&mut self, id: Uuid, current_name: &str) {
+        if self.palette.is_none() {
+            self.tray
+                .notify(APP_TITLE, "The palette is unavailable.", true);
+            return;
+        }
+        let data = self.palette_data();
+        if let Some(palette) = self.palette.as_mut() {
+            palette.open(data);
+            palette.begin_preset_rename(id, current_name);
+        }
+        self.palette_open.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn palette_commit_preset_rename(&mut self) {
+        let Some((id, raw_name)) = self
+            .palette
+            .as_ref()
+            .and_then(|palette| palette.preset_rename_request())
+        else {
+            return;
+        };
+        if raw_name.is_empty() {
+            self.tray
+                .notify(APP_TITLE, "Preset name cannot be empty.", true);
+            return;
+        }
+        let store = FilePresetStore::new(self.paths.clone());
+        let service = PresetService::new(&store);
+        match service.rename(&id.to_string(), &raw_name) {
+            Ok(preset) => {
+                self.hide_palette();
+                self.tray.notify(
+                    APP_TITLE,
+                    &format!("Preset renamed to \"{}\"", preset.name),
+                    false,
+                );
+            }
+            Err(PresetError::NameTaken(name)) => {
+                self.tray.notify(
+                    APP_TITLE,
+                    &format!("A preset named \"{name}\" already exists."),
+                    true,
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, preset = %id, "failed to rename preset");
+                self.tray.notify(
+                    APP_TITLE,
+                    &format!("Could not rename the preset: {error}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn delete_preset(&mut self, id: Uuid, name: &str) {
+        if !self.confirm_delete_preset(name) {
+            return;
+        }
+        let store = FilePresetStore::new(self.paths.clone());
+        let service = PresetService::new(&store);
+        match service.delete(&id.to_string()) {
+            Ok(meta) => {
+                self.refresh_palette_data();
+                self.tray.notify(
+                    APP_TITLE,
+                    &format!("Preset deleted: \"{}\"", meta.name),
+                    false,
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, preset = %name, "failed to delete preset");
+                self.tray.notify(
+                    APP_TITLE,
+                    &format!("Could not delete the preset: {error}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn confirm_delete_preset(&self, name: &str) -> bool {
+        let text = format!("Delete preset \"{name}\"?\n\nThis cannot be undone.");
+        let text_wide = win::wide(&text);
+        let caption_wide = win::wide(APP_TITLE);
+        // SAFETY: valid owner window and NUL-terminated strings alive for the call.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                PCWSTR(text_wide.as_ptr()),
+                PCWSTR(caption_wide.as_ptr()),
+                MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+            )
+        };
+        answer == IDYES
     }
 
     // ----- background actions ----------------------------------------------
@@ -684,10 +831,10 @@ impl App {
             label: "Save current as preset".to_owned(),
             action: PaletteCommand::SavePreset,
         });
-        for meta in FilePresetStore::new(self.paths.clone())
+        let presets = FilePresetStore::new(self.paths.clone())
             .list()
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        for meta in &presets {
             commands.push(CommandEntry {
                 label: format!(
                     "Restore preset: {} ({}w/{}t)",
@@ -695,7 +842,25 @@ impl App {
                 ),
                 action: PaletteCommand::RestorePreset {
                     id: meta.id,
-                    name: meta.name,
+                    name: meta.name.clone(),
+                },
+            });
+        }
+        for meta in &presets {
+            commands.push(CommandEntry {
+                label: format!("Rename preset: {}", meta.name),
+                action: PaletteCommand::RenamePreset {
+                    id: meta.id,
+                    name: meta.name.clone(),
+                },
+            });
+        }
+        for meta in &presets {
+            commands.push(CommandEntry {
+                label: format!("Delete preset: {}", meta.name),
+                action: PaletteCommand::DeletePreset {
+                    id: meta.id,
+                    name: meta.name.clone(),
                 },
             });
         }
@@ -834,7 +999,7 @@ impl App {
         if self
             .palette
             .as_ref()
-            .is_some_and(|palette| palette.is_editing_alias())
+            .is_some_and(|palette| palette.is_editing())
         {
             return;
         }
@@ -853,7 +1018,7 @@ impl App {
 
     pub(crate) fn palette_wheel(&mut self, delta: i32) {
         if let Some(palette) = self.palette.as_mut() {
-            if palette.is_editing_alias() {
+            if palette.is_editing() {
                 return;
             }
             palette.move_selection(if delta > 0 { -3 } else { 3 });
@@ -861,19 +1026,29 @@ impl App {
     }
 
     pub(crate) fn palette_key(&mut self, vk: u32) {
-        // Inline alias editing intercepts keys so Ctrl+Del etc. cannot act on
-        // the list while the search field holds an alias.
+        // Inline alias/preset editing intercepts keys so Ctrl+Del etc. cannot
+        // act on the list while the search field holds an editable value.
         let editing = self
             .palette
             .as_ref()
-            .is_some_and(|palette| palette.is_editing_alias());
+            .is_some_and(|palette| palette.is_editing());
         if editing {
+            let editing_preset = self
+                .palette
+                .as_ref()
+                .is_some_and(|palette| palette.is_editing_preset());
             if vk == u32::from(VK_ESCAPE.0) {
-                if let Some(palette) = self.palette.as_mut() {
+                if editing_preset {
+                    self.hide_palette();
+                } else if let Some(palette) = self.palette.as_mut() {
                     palette.cancel_alias_edit();
                 }
             } else if vk == u32::from(VK_RETURN.0) {
-                self.palette_commit_alias_edit();
+                if editing_preset {
+                    self.palette_commit_preset_rename();
+                } else {
+                    self.palette_commit_alias_edit();
+                }
             } else if vk == u32::from(VK_BACK.0) {
                 if let Some(palette) = self.palette.as_mut() {
                     palette.backspace();
@@ -1084,6 +1259,8 @@ impl App {
                     }
                 }
             }
+            PaletteCommand::RenamePreset { id, name } => self.open_preset_rename(id, &name),
+            PaletteCommand::DeletePreset { id, name } => self.delete_preset(id, &name),
             PaletteCommand::OpenSettings => self.open_settings(),
         }
     }
