@@ -15,9 +15,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, HWND_BROADCAST, MB_ICONERROR,
-    MB_OK, MSG, MessageBoxW, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
-    SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, HWND_BROADCAST, MSG,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage,
+    WINDOW_EX_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 use wxp_store::Paths;
@@ -26,6 +26,7 @@ mod alias_tooltip;
 mod app;
 mod autostart;
 mod folder_icon;
+mod message_dialog;
 mod messages;
 mod monitor;
 mod palette;
@@ -52,17 +53,11 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            let text = win::wide(&format!("WinExplorer+ could not start:\n{error:#}"));
-            let caption = win::wide("WinExplorer+");
-            // SAFETY: NUL-terminated buffers stay alive for the call.
-            unsafe {
-                let _ = MessageBoxW(
-                    None,
-                    PCWSTR(text.as_ptr()),
-                    PCWSTR(caption.as_ptr()),
-                    MB_OK | MB_ICONERROR,
-                );
-            }
+            message_dialog::error(
+                None,
+                "WinExplorer+ could not start",
+                &format!("WinExplorer+ could not start:\n{error:#}"),
+            );
             std::process::ExitCode::from(1)
         }
     }

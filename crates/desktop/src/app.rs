@@ -14,11 +14,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
-    GetCursorPos, GetWindowLongPtrW, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, MB_YESNO, MENU_ITEM_FLAGS, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MessageBoxW, PostMessageW, PostQuitMessage, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    GetCursorPos, GetWindowLongPtrW, MENU_ITEM_FLAGS, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    PostMessageW, PostQuitMessage, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 use windows::core::PCWSTR;
 use wxp_core::{
@@ -31,6 +30,7 @@ use wxp_store::{FileAliasStore, FilePresetStore, FileSessionStore, Paths, Settin
 
 use crate::alias_tooltip::AliasTooltipHandle;
 use crate::autostart;
+use crate::message_dialog;
 use crate::messages::{
     WM_APP_NOTIFY, WM_APP_PALETTE_REFRESH, WM_APP_PROMPT_RESTORE, WM_APP_STATUS, WM_APP_TRAY,
 };
@@ -658,19 +658,13 @@ impl App {
     }
 
     fn confirm_delete_preset(&self, name: &str) -> bool {
-        let text = format!("Delete preset \"{name}\"?\n\nThis cannot be undone.");
-        let text_wide = win::wide(&text);
-        let caption_wide = win::wide(APP_TITLE);
-        // SAFETY: valid owner window and NUL-terminated strings alive for the call.
-        let answer = unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                PCWSTR(text_wide.as_ptr()),
-                PCWSTR(caption_wide.as_ptr()),
-                MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
-            )
-        };
-        answer == IDYES
+        message_dialog::destructive_confirm(
+            Some(self.hwnd),
+            "Delete preset?",
+            &format!("Preset \"{name}\" will be permanently removed. This cannot be undone."),
+            "Delete",
+            "Cancel",
+        )
     }
 
     // ----- background actions ----------------------------------------------
@@ -1470,17 +1464,7 @@ impl App {
             .as_ref()
             .map(|window| window.hwnd)
             .unwrap_or(self.hwnd);
-        let text_wide = win::wide(text);
-        let caption_wide = win::wide(APP_TITLE);
-        // SAFETY: valid owner window and NUL-terminated strings alive for the call.
-        unsafe {
-            let _ = MessageBoxW(
-                Some(owner),
-                PCWSTR(text_wide.as_ptr()),
-                PCWSTR(caption_wide.as_ptr()),
-                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
-            );
-        }
+        message_dialog::error(Some(owner), "WinExplorer+", text);
     }
 
     // ----- startup restore prompt -----------------------------------------
@@ -1506,22 +1490,17 @@ impl App {
         };
 
         let text = format!(
-            "Restore the previous session ({} window(s), {} tab(s))?",
+            "WinExplorer+ found a session with {} window(s) and {} tab(s) from before the last restart.",
             session.windows.len(),
             session.tab_count()
         );
-        let text_wide = win::wide(&text);
-        let caption_wide = win::wide(APP_TITLE);
-        // SAFETY: valid owner window and NUL-terminated strings alive for the call.
-        let answer = unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                PCWSTR(text_wide.as_ptr()),
-                PCWSTR(caption_wide.as_ptr()),
-                MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
-            )
-        };
-        if answer == IDYES {
+        if message_dialog::confirm(
+            Some(self.hwnd),
+            "Restore previous session?",
+            &text,
+            "Restore",
+            "Not now",
+        ) {
             self.start_restore(session.windows, "Previous session");
         }
     }
