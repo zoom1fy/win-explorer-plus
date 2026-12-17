@@ -171,7 +171,7 @@ live-проверка многомониторного/высокого DPI.
 
 | Метрика | Значение | Как измерено |
 |---|---|---|
-| Размер `wxp-desktop.exe` (release) | **1.25 МБ** (1 306 624 байт) | `Get-Item target\release\wxp-desktop.exe` |
+| Размер `wxp-desktop.exe` (release) | **1.25 МБ** (1 309 184 байт) | `Get-Item target\release\wxp-desktop.exe` |
 | Размер `wxp.exe` (release) | 1.29 МБ (1 348 608 байт) | `Get-Item target\release\wxp.exe` |
 | Unit-тесты | **125** (core 61, explorer 4, store 34, desktop 26) | `cargo test --workspace` |
 | Интеграционный тест (3 вкладки) | 1 passed, 10.37 с | `session_roundtrip --ignored` |
@@ -300,6 +300,27 @@ Live-проверка CLI (release, временный `WXP_DATA_DIR`, окно 
   `wxp session capture` подтвердил все 5 путей; окно закрыто после проверки;
 * unit-тесты: topmost non-minimized выбор, fallback на свёрнутое окно без
   активной вкладки, компактная метка `5t` против `2w/5t` у legacy-пресета.
+
+## Оптимизация горячих путей — 2026-12-17
+
+| Что | Было | Стало |
+|---|---|---|
+| Цикл monitor'а (`refresh_index` + autosave snapshot) | `IShellWindows` перечитывался для `windows()` и затем для каждой `tabs()` (N+2 COM-прохода); `read window tabs` ~14–16 мс | один проход на цикл: `Worker` кэширует `ShellEntry` 150 мс, мутации сбрасывают кэш; `read window tabs` **0 мс**, `enumerated Explorer windows` **0–1 мс** (было 15–17 мс) |
+| Периодический refresh открытой палитры | каждую секунду читал и парсил `session.json` и все `presets/*.json` в UI-потоке | обновляет только вкладки из `TabIndex`; при неизменном списке не фильтрует и не перерисовывает; диск читается только при открытии палитры |
+| Отрисовка оверлея | 4 новых `ID2D1SolidColorBrush` и `Vec<u16>` на каждую строку каждый кадр | кисти кэшируются на render target; UTF-16 для `DrawText` кодируется в стековый буфер (≤128 байт) без heap-аллокации |
+| Простой оверлея без окон Explorer | поток просыпался каждые 2 мс (500 Гц) | 20 мс (50 Гц), при видимых окнах остаются 2 мс для плавного drag/minimize |
+| Палитра: вторичная строка пути | `as_navigate_arg().into_owned()` аллоцировал строку на каждую строку каждый кадр | `Location::as_navigate_arg` возвращает заимствованный `Cow` для UTF-8 путей; алиасы форматируются как раньше |
+| Hover-тултип: определение класса окна | `String::from_utf16_lossy` каждые 120 мс | сравнение UTF-16 напрямую, без аллокации |
+
+Live-замер release-сборки (`WXP_DATA_DIR` = временная папка, 2 временных окна Explorer,
+3 вкладки, idle 10 с после прогрева): **171.9 мс CPU за 10 с** (85.9 мс / 5 с),
+19 потоков, 330 handles, 37.7 МБ working set / 17.0 МБ private. В логе на каждом
+цикле `read tab index tabs=3 elapsed_ms=15` + `read window tabs ... elapsed_ms=0` +
+`read active tab ... elapsed_ms=1–2`. Временные окна закрыты, временные данные удалены.
+
+Остаётся осознанным компромиссом: опрос 2 мс при наличии видимых окон Explorer —
+цена плавного следования оверлея за drag/minimize/maximize; переход на WinEvent-hook
+даст меньший CPU, но требует отдельной аккуратной проверки гонок с перерисовкой.
 
 ## Как повторить
 

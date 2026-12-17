@@ -470,6 +470,10 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool
 * `shell_handles()` — лёгкое перечисление только HWND для поллинга появления
   окна/вкладки; `shell_entries()` — полное (имя + `LocationURL` с percent-decode,
   а `Document.Folder.Self.Path` только для виртуальных папок).
+* `Worker` держит короткоживущий кэш `ShellEntry` (150 мс): `windows()`/`tabs()`/
+  `tab_index_entries()` одного цикла monitor'а переиспользуют один проход
+  `IShellWindows` (0–1 мс вместо 14–16 мс), а любые мутации (`open_window`,
+  `open_tab`, `navigate`, `close`, `close_window`) сбрасывают кэш сразу.
 * `ExplorerClient::tab_bounds()` (вне порта `Explorer`) читает `BoundingRectangle`
   элементов `TabItem` через `UIA` на MTA-воркере; используется hover-тултипом
   алиасов (и пригодится будущему оверлею).
@@ -600,7 +604,9 @@ crates/desktop/src/
   `pending_aliases`, загруженные из `aliases.json` при старте, сопоставляя их по
   `(window, location)`; неотработанные записи окон, которых сейчас нет, остаются в
   очереди. Набор live-алиасов и цветов сохраняется атомарно при `F2`/`F3`, закрытии
-  вкладки и скрытии палитры.
+  вкладки и скрытии палитры. Периодический refresh палитры (`Palette::set_tabs`)
+  обновляет только вкладки из кэша и не перечитывает `session.json`/`presets/*.json`
+  с диска; если вкладки не изменились, фильтрация и перерисовка не запускаются.
 * **Оверлей-полоса вкладок** (`tab_overlay.rs`, `tab_colors.rs`): отдельный поток
   `wxp-tab-overlay` создаёт на каждое видимое окно Explorer borderless popup
   `WxpTabOverlay` (`WS_POPUP | WS_THICKFRAME`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`,
