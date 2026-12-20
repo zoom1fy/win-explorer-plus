@@ -47,9 +47,10 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -518,7 +519,6 @@ struct OverlayWindow {
     scroll_right_hover: f32,
     last_pointer: Option<(i32, i32)>,
     tracking_mouse: bool,
-    owned_by_target: bool,
     transitions_forced: bool,
     pending_add: bool,
     formats: Option<OverlayFormats>,
@@ -584,7 +584,6 @@ impl OverlayWindow {
             scroll_right_hover: 0.0,
             last_pointer: None,
             tracking_mouse: false,
-            owned_by_target: false,
             transitions_forced: false,
             pending_add: false,
             formats: None,
@@ -955,9 +954,11 @@ impl OverlayWindow {
             let _ = unsafe { SetWindowPos(self.hwnd, None, view.x, view.y, w, h, flags) };
             self.placed = Some(view);
         }
-        if !self.owned_by_target {
-            place_above_target(self.target, self.hwnd);
-        }
+        // Keep the overlay directly above its Explorer window in the Z order.
+        // Cross-process owner assignment alone does not keep the popup in the
+        // target's Z-order band: it would stay above unrelated windows that
+        // cover the Explorer window.
+        place_above_target(self.target, self.hwnd);
         Some(())
     }
 
@@ -1735,6 +1736,11 @@ fn create_format_with_family(
     }
 }
 
+struct DesiredOverlay {
+    window: WindowHandle,
+    tabs: Vec<TabEntry>,
+}
+
 struct OverlayApp {
     factory: ID2D1Factory,
     write_factory: IDWriteFactory,
@@ -1742,6 +1748,7 @@ struct OverlayApp {
     tab_index: TabIndex,
     paths: Paths,
     windows: HashMap<isize, OverlayWindow>,
+    desired: HashMap<isize, DesiredOverlay>,
     hinstance: HINSTANCE,
     events_tx: Sender<OverlayEvent>,
     hover: OverlayHoverRegistry,
@@ -1810,25 +1817,52 @@ impl OverlayApp {
                 publish_overlay_hover(&hover_registry, raw, None);
                 self.windows.remove(&raw);
             }
+            let mut desired = HashMap::with_capacity(by_window.len());
             for (window, tabs) in by_window {
                 let raw = window.get();
-                if !self.windows.contains_key(&raw) {
-                    match self.create_overlay(window) {
-                        Ok(()) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, window = %window, "tab overlay: cannot create window");
-                            continue;
-                        }
-                    }
-                }
-                if let Some(overlay) = self.windows.get_mut(&raw) {
-                    if overlay.tabs != tabs {
-                        overlay.apply_tabs(tabs, now);
+                if self
+                    .windows
+                    .get(&raw)
+                    .is_some_and(|overlay| overlay.tabs != tabs)
+                {
+                    if let Some(overlay) = self.windows.get_mut(&raw) {
+                        overlay.apply_tabs(tabs.clone(), now);
                         publish_overlay_hover(&hover_registry, raw, overlay.hover_info());
                         busy = true;
                     }
                 }
+                desired.insert(raw, DesiredOverlay { window, tabs });
             }
+            self.desired = desired;
+        }
+
+        // Overlay windows may only be created for targets on the current
+        // virtual desktop: a popup created while the target is cloaked would
+        // stay on the current desktop and float over unrelated windows. Keep
+        // the desired tabs cached and create the overlay once it becomes
+        // visible on this desktop.
+        let missing: Vec<isize> = self
+            .desired
+            .keys()
+            .copied()
+            .filter(|raw| !self.windows.contains_key(raw))
+            .filter(|raw| target_is_overlayable(win::hwnd(*raw)))
+            .collect();
+        for raw in missing {
+            let Some(desired) = self.desired.get(&raw) else {
+                continue;
+            };
+            let window = desired.window;
+            let tabs = desired.tabs.clone();
+            if let Err(error) = self.create_overlay(window) {
+                tracing::debug!(%error, window = %window, "tab overlay: cannot create window");
+                continue;
+            }
+            if let Some(overlay) = self.windows.get_mut(&raw) {
+                overlay.apply_tabs(tabs, now);
+                publish_overlay_hover(&hover_registry, raw, overlay.hover_info());
+            }
+            busy = true;
         }
 
         let client_for_requests = Arc::clone(&self.client);
@@ -1843,7 +1877,7 @@ impl OverlayApp {
             };
             let target = overlay.target;
             // SAFETY: handles are checked with IsWindow before use.
-            if !unsafe { IsWindow(Some(target)) }.as_bool() {
+            if !unsafe { IsWindow(Some(target)) }.as_bool() || is_cloaked(target) {
                 gone.push(raw);
                 publish_overlay_hover(&hover_registry, raw, None);
                 continue;
@@ -2151,7 +2185,6 @@ impl OverlayApp {
         };
         let mut overlay = OverlayWindow::new(hwnd, target);
         overlay.dark = dark;
-        overlay.owned_by_target = applied;
         // Windows hides an owned popup immediately when its owner minimizes,
         // and DWM only animates the native Explorer frame — revealing the
         // native tab strip during the minimize/restore animation. Forcing
@@ -2586,6 +2619,7 @@ fn run(
         tab_index,
         paths,
         windows: HashMap::new(),
+        desired: HashMap::new(),
         hinstance,
         events_tx,
         hover,
@@ -2630,6 +2664,42 @@ fn run(
     }
     // Destroying the map destroys all overlay windows while `app` is still alive.
     app.windows.clear();
+}
+
+/// A window on another virtual desktop is cloaked by DWM while still
+/// reporting `IsWindowVisible == true`, so it must not produce an overlay on
+/// the current desktop.
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is a valid 4-byte output buffer for a live handle.
+    let queried = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    queried && cloaked != 0
+}
+
+fn overlay_allowed(alive: bool, visible: bool, iconic: bool, cloaked: bool) -> bool {
+    alive && visible && !iconic && !cloaked
+}
+
+fn target_is_overlayable(window: HWND) -> bool {
+    // SAFETY: Win32 visibility predicates accept any handle and return false
+    // for invalid ones.
+    let alive = unsafe { IsWindow(Some(window)) }.as_bool();
+    if !alive {
+        return false;
+    }
+    // SAFETY: `window` is a live handle checked above.
+    let visible = unsafe { IsWindowVisible(window) }.as_bool();
+    // SAFETY: same as above.
+    let iconic = unsafe { IsIconic(window) }.as_bool();
+    overlay_allowed(true, visible, iconic, is_cloaked(window))
 }
 
 fn disable_target_transitions(target: HWND) -> bool {
@@ -3070,6 +3140,15 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn overlay_allowed_rejects_cloaked_hidden_and_minimized_windows() {
+        assert!(overlay_allowed(true, true, false, false));
+        assert!(!overlay_allowed(false, true, false, false));
+        assert!(!overlay_allowed(true, false, false, false));
+        assert!(!overlay_allowed(true, true, true, false));
+        assert!(!overlay_allowed(true, true, false, true));
     }
 
     #[test]
