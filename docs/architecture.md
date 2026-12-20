@@ -551,13 +551,17 @@ crates/desktop/src/
 ├─ tab_colors.rs      // RGB-палитра 8 цветов вкладок и дефолтный цвет папки
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
 ├─ settings_window.rs // кастомное Direct2D/DirectWrite-окно настроек: карточки-переключатели,
-│                     // Data folder, Save/Cancel, темы, DWM backdrop, клавиатура
+│                     // Data folder (Open folder / Copy path), Save/Cancel, темы, DWM backdrop,
+│                     // клавиатура
+├─ restore_progress.rs // no-activate тост прогресса восстановления (Direct2D/DirectWrite,
+│                      // прогресс-бар, автоскрытие по таймеру, WM_APP_RESTORE_PROGRESS)
 ├─ message_dialog.rs  // кастомные модальные подтверждения/алерты (Direct2D/DirectWrite,
 │                     // destructive/error варианты, wrap-текст, клавиатура, fallback MessageBox)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
+├─ clipboard.rs       // копирование текста в буфер обмена (Win32 clipboard API)
 ├─ status.rs          // потокобезопасная строка статуса + PostMessage(WM_APP_STATUS)
 ├─ messages.rs        // WM_APP_* идентификаторы
-└─ win.rs             // wide(), HWND ↔ isize, focus()
+└─ win.rs             // wide(), HWND ↔ isize, focus(), open_path()
 ```
 
 * Долгие операции (восстановление, сохранение) идут в отдельных потоках через
@@ -566,7 +570,21 @@ crates/desktop/src/
 * Потоки общаются с окном трея только через `PostMessageW`: `WM_APP_STATUS` (обновить
   tooltip из общей строки), `WM_APP_NOTIFY` (показать уведомление; указатель на
   `Box<NotifyPayload>` передаётся через lParam и освобождается в WndProc), `WM_APP_TRAY`
-  (клик по иконке), `WM_APP_PROMPT_RESTORE` (стартовый вопрос после ребута).
+  (клик по иконке), `WM_APP_PROMPT_RESTORE` (стартовый вопрос после ребута),
+  `WM_APP_RESTORE_PROGRESS` (обновить тост прогресса восстановления; `Box<RestoreProgressEvent>`
+  в lParam, освобождается в WndProc).
+* Прогресс восстановления (`restore_progress.rs`): маленькое topmost no-activate окно
+  `WxpRestoreProgress` (`WS_POPUP`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`,
+  `WM_MOUSEACTIVATE=MA_NOACTIVATE`, `WM_NCCALCSIZE=0`, `WM_NCHITTEST=HTCLIENT`) в правом
+  нижнем углу рабочей области primary-монитора (`SPI_GETWORKAREA`, отступ 24 DIP, clamp)
+  с масштабированием по DPI (`GetDpiForSystem` / `WM_DPICHANGED`). Программный
+  Direct2D/DirectWrite-рендер в тёмной/светлой теме с DWM `DWMSBT_TRANSIENTWINDOW`:
+  заголовок, строка деталей с многоточием и закруглённый прогресс-бар (accent, при
+  ошибке красный, по завершении полный). Воркер restore шлёт `RestoreProgressEvent::{Update,
+  Finished}`; `Finished` взводит таймер автоскрытия 1800 мс (`WM_TIMER`), новое
+  восстановление сбрасывает состояние и снимает старый таймер; при `WM_CLOSE`/shutdown окно
+  уничтожается. Сбой создания окна логируется и не прерывает restore (статус трея и
+  уведомления работают как раньше).
 * `settings.json` (`wxp_store::Settings`): `autosave.{enabled, poll_interval_ms, debounce_ms}`,
   `startup.prompt_restore`; значения клампятся (`MIN_POLL_INTERVAL_MS`..`MAX_INTERVAL_MS`),
   битый JSON уходит в `corrupt/` и заменяется дефолтами. Галочка autostart читает/пишет
@@ -574,8 +592,9 @@ crates/desktop/src/
 * Окно настроек (`settings_window.rs`): безрамочный `WS_POPUP | WS_THICKFRAME`
   с DWM `DWMSBT_TRANSIENTWINDOW`, `DWMWCP_ROUND`, `DwmExtendFrameIntoClientArea` и
   прозрачным Direct2D clear; контент рисуется Direct2D/DirectWrite (Segoe UI Variable
-  с fallback) — карточки-переключатели autostart/autosave, карточка Data folder,
-  подсказка хоткеев и кнопки Cancel/Save; состояния наведения/фокуса и hit-testing
+  с fallback) — карточки-переключатели autostart, restore prompt и autosave,
+  карточка Data folder с кнопками Open folder / Copy path (открытие папки через `ShellExecuteW`,
+  копирование пути в буфер обмена), подсказка хоткеев и кнопки Cancel/Save; состояния наведения/фокуса и hit-testing
   считаются в DIP и масштабируются по DPI (`WM_DPICHANGED`), заголовок перетаскивает
   окно (`WM_NCHITTEST=HTCAPTION`), `Tab`/`Shift+Tab`/`Space`/`Enter`/`Esc`
   обрабатываются в `settings_wnd_proc` (поэтому `IsDialogMessageW` в главном цикле

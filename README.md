@@ -25,7 +25,13 @@ UI Automation APIs, then restores them on demand.
 - **Autosave** — tracks open Explorer windows and tabs in the background and
   keeps the last five session snapshots.
 - **Restore after reboot** — asks whether to restore the previous session when
-  Windows starts, and never restores without confirmation.
+  Windows starts, and never restores without confirmation. The setting can be
+  toggled in the settings window, alongside autostart and autosave.
+- **Restore progress** — a small non-activating toast in the bottom-right corner
+  shows the current restore step and progress bar, then the final result, and
+  hides itself automatically without stealing focus.
+- **Settings window** — toggle autostart, restore prompt and autosave; the Data
+  folder card can open the data folder or copy its path to the clipboard.
 - **Presets** — save the current Explorer window with all its tabs as a named
   preset; restore, rename and delete presets from the tray menu or the palette.
 - **Command palette** — press `Ctrl+Shift+E` to search all open tabs by title or

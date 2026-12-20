@@ -1,10 +1,11 @@
 //! Modern custom-drawn settings window.
 //!
 //! The window is a borderless DWM-rounded popup painted with Direct2D and
-//! DirectWrite, matching the palette and tab overlay: two toggle cards
-//! (autostart, autosave), a data-folder card, and Save / Cancel buttons.
-//! Keyboard focus (Tab / Shift+Tab, Space, Enter, Esc) and mouse interaction
-//! are handled directly; there are no native child controls.
+//! DirectWrite, matching the palette and tab overlay: three toggle cards
+//! (autostart, restore prompt, autosave), a data-folder card with Open folder /
+//! Copy path buttons, and Save / Cancel buttons. Keyboard focus
+//! (Tab / Shift+Tab, Space, Enter, Esc) and mouse
+//! interaction are handled directly; there are no native child controls.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -65,17 +66,24 @@ pub const SETTINGS_CLASS: &str = "WxpSettingsWindow";
 pub const SETTINGS_TITLE: &str = "WinExplorer+ Settings";
 
 const WIDTH: f32 = 540.0;
-const HEIGHT: f32 = 492.0;
+const HEIGHT: f32 = 630.0;
 const CARD_X: f32 = 24.0;
 const CARD_W: f32 = 492.0;
 const CARD_H: f32 = 78.0;
 const AUTOSTART_Y: f32 = 102.0;
-const AUTOSAVE_Y: f32 = 216.0;
-const DATA_Y: f32 = 314.0;
-const DATA_H: f32 = 84.0;
+const PROMPT_RESTORE_Y: f32 = 216.0;
+const AUTOSAVE_Y: f32 = 330.0;
+const DATA_Y: f32 = 428.0;
+const DATA_H: f32 = 118.0;
+const DATA_OPEN_X: f32 = CARD_X + 16.0;
+const DATA_OPEN_W: f32 = 124.0;
+const DATA_COPY_X: f32 = DATA_OPEN_X + DATA_OPEN_W + 8.0;
+const DATA_COPY_W: f32 = 112.0;
+const DATA_BUTTON_Y: f32 = DATA_Y + 70.0;
+const DATA_BUTTON_H: f32 = 30.0;
 const BUTTON_W: f32 = 96.0;
 const BUTTON_H: f32 = 36.0;
-const BUTTON_Y: f32 = 432.0;
+const BUTTON_Y: f32 = 570.0;
 const CLOSE_RECT: RectF = RectF {
     x: 488.0,
     y: 18.0,
@@ -88,21 +96,27 @@ const GLYPH_CLOSE: char = '\u{E8BB}';
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     Autostart,
+    PromptRestore,
     Autosave,
+    DataOpen,
+    DataCopy,
     Save,
     Cancel,
 }
 
 impl Focus {
     fn next(self, backwards: bool) -> Self {
-        const ORDER: [Focus; 4] = [
+        const ORDER: [Focus; 7] = [
             Focus::Autostart,
+            Focus::PromptRestore,
             Focus::Autosave,
+            Focus::DataOpen,
+            Focus::DataCopy,
             Focus::Save,
             Focus::Cancel,
         ];
         let index = ORDER.iter().position(|item| *item == self).unwrap_or(0);
-        let step = if backwards { 3 } else { 1 };
+        let step = if backwards { ORDER.len() - 1 } else { 1 };
         ORDER[(index + step) % ORDER.len()]
     }
 }
@@ -110,7 +124,10 @@ impl Focus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Autostart,
+    PromptRestore,
     Autosave,
+    DataOpen,
+    DataCopy,
     Save,
     Cancel,
     Close,
@@ -134,12 +151,16 @@ pub(crate) enum SettingsAction {
     None,
     Save,
     Cancel,
+    OpenDataFolder,
+    CopyDataPath,
 }
 
 pub(crate) enum SettingsKeyAction {
     None,
     Save,
     Cancel,
+    OpenDataFolder,
+    CopyDataPath,
 }
 
 struct Formats {
@@ -235,6 +256,7 @@ pub struct SettingsWindow {
     formats: Option<Formats>,
     brushes: Option<Brushes>,
     autostart_enabled: bool,
+    prompt_restore_enabled: bool,
     autosave_enabled: bool,
     focus: Focus,
     hover: Option<Hit>,
@@ -332,6 +354,7 @@ impl SettingsWindow {
             formats,
             brushes: None,
             autostart_enabled: autostart::is_enabled(),
+            prompt_restore_enabled: app.settings.startup.prompt_restore,
             autosave_enabled: app.settings.autosave.enabled,
             focus: Focus::Autostart,
             hover: None,
@@ -349,6 +372,10 @@ impl SettingsWindow {
 
     pub fn autosave_checked(&self) -> bool {
         self.autosave_enabled
+    }
+
+    pub(crate) fn prompt_restore_checked(&self) -> bool {
+        self.prompt_restore_enabled
     }
 
     /// Destroys the window and releases Direct2D resources.
@@ -624,7 +651,24 @@ impl SettingsWindow {
             "Launch WinExplorer+ in the tray when you sign in",
             self.autostart_enabled,
         );
-        self.draw_section(target, formats, brushes, theme, "Session", 196.0 * scale);
+        self.draw_toggle_card(
+            target,
+            formats,
+            brushes,
+            theme,
+            RectF {
+                x: CARD_X * scale,
+                y: PROMPT_RESTORE_Y * scale,
+                w: CARD_W * scale,
+                h: CARD_H * scale,
+            },
+            Hit::PromptRestore,
+            Focus::PromptRestore,
+            "Restore prompt after restart",
+            "Ask before reopening the previous session when Windows starts",
+            self.prompt_restore_enabled,
+        );
+        self.draw_section(target, formats, brushes, theme, "Session", 310.0 * scale);
         self.draw_toggle_card(
             target,
             formats,
@@ -678,18 +722,27 @@ impl SettingsWindow {
             },
             &brushes.text,
         );
-        set_brush_color(&brushes.text, theme.hint);
-        draw_text(
+        let data_open = scaled_rect(data_open_rect(), scale);
+        self.draw_secondary_button(
             target,
-            "Presets and sessions are managed from the palette and the wxp CLI.",
-            &formats.hint,
-            &D2D_RECT_F {
-                left: (CARD_X + 16.0) * scale,
-                top: (DATA_Y + 56.0) * scale,
-                right: (CARD_X + CARD_W - 16.0) * scale,
-                bottom: (DATA_Y + 76.0) * scale,
-            },
-            &brushes.text,
+            formats,
+            brushes,
+            theme,
+            data_open,
+            "Open folder",
+            Hit::DataOpen,
+            Focus::DataOpen,
+        );
+        let data_copy = scaled_rect(data_copy_rect(), scale);
+        self.draw_secondary_button(
+            target,
+            formats,
+            brushes,
+            theme,
+            data_copy,
+            "Copy path",
+            Hit::DataCopy,
+            Focus::DataCopy,
         );
 
         // Footer hint and buttons.
@@ -700,9 +753,9 @@ impl SettingsWindow {
             &formats.hint,
             &D2D_RECT_F {
                 left: 24.0 * scale,
-                top: 432.0 * scale,
+                top: BUTTON_Y * scale,
                 right: 300.0 * scale,
-                bottom: 468.0 * scale,
+                bottom: (BUTTON_Y + BUTTON_H) * scale,
             },
             &brushes.text,
         );
@@ -719,43 +772,15 @@ impl SettingsWindow {
             w: BUTTON_W * scale,
             h: BUTTON_H * scale,
         };
-        let cancel_hover = self.hover == Some(Hit::Cancel) || self.focus == Focus::Cancel;
-        let cancel_fill = if cancel_hover {
-            theme.button_secondary_hover
-        } else {
-            theme.button_secondary
-        };
-        fill_round(
+        self.draw_secondary_button(
             target,
-            &brushes.shape,
+            formats,
+            brushes,
+            theme,
             cancel,
-            8.0 * scale,
-            cancel_fill,
-            1.0,
-        );
-        stroke_round(
-            target,
-            &brushes.shape,
-            cancel,
-            8.0 * scale,
-            if self.focus == Focus::Cancel {
-                theme.accent
-            } else {
-                theme.border
-            },
-            if self.focus == Focus::Cancel {
-                1.5
-            } else {
-                1.0
-            },
-        );
-        set_brush_color(&brushes.text, theme.text);
-        draw_text(
-            target,
             "Cancel",
-            &formats.button,
-            &rect_from(cancel),
-            &brushes.text,
+            Hit::Cancel,
+            Focus::Cancel,
         );
 
         let save_hover = self.hover == Some(Hit::Save) || self.focus == Focus::Save;
@@ -917,6 +942,44 @@ impl SettingsWindow {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_secondary_button(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        formats: &Formats,
+        brushes: &Brushes,
+        theme: &Theme,
+        rect: RectF,
+        label: &str,
+        hit: Hit,
+        focus: Focus,
+    ) {
+        let scale = self.scale;
+        let focused = self.focus == focus;
+        let fill = if self.hover == Some(hit) || focused {
+            theme.button_secondary_hover
+        } else {
+            theme.button_secondary
+        };
+        fill_round(target, &brushes.shape, rect, 8.0 * scale, fill, 1.0);
+        stroke_round(
+            target,
+            &brushes.shape,
+            rect,
+            8.0 * scale,
+            if focused { theme.accent } else { theme.border },
+            if focused { 1.5 } else { 1.0 },
+        );
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            label,
+            &formats.button,
+            &rect_from(rect),
+            &brushes.text,
+        );
+    }
+
     fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
         hit_test(x, y, self.scale)
     }
@@ -956,11 +1019,27 @@ impl SettingsWindow {
                 self.invalidate();
                 SettingsAction::None
             }
+            Some(Hit::PromptRestore) => {
+                self.prompt_restore_enabled = !self.prompt_restore_enabled;
+                self.focus = Focus::PromptRestore;
+                self.invalidate();
+                SettingsAction::None
+            }
             Some(Hit::Autosave) => {
                 self.autosave_enabled = !self.autosave_enabled;
                 self.focus = Focus::Autosave;
                 self.invalidate();
                 SettingsAction::None
+            }
+            Some(Hit::DataOpen) => {
+                self.focus = Focus::DataOpen;
+                self.invalidate();
+                SettingsAction::OpenDataFolder
+            }
+            Some(Hit::DataCopy) => {
+                self.focus = Focus::DataCopy;
+                self.invalidate();
+                SettingsAction::CopyDataPath
             }
             Some(Hit::Save) => {
                 self.focus = Focus::Save;
@@ -991,10 +1070,16 @@ impl SettingsWindow {
                     self.autostart_enabled = !self.autostart_enabled;
                     self.invalidate();
                 }
+                Focus::PromptRestore => {
+                    self.prompt_restore_enabled = !self.prompt_restore_enabled;
+                    self.invalidate();
+                }
                 Focus::Autosave => {
                     self.autosave_enabled = !self.autosave_enabled;
                     self.invalidate();
                 }
+                Focus::DataOpen => return SettingsKeyAction::OpenDataFolder,
+                Focus::DataCopy => return SettingsKeyAction::CopyDataPath,
                 Focus::Save => return SettingsKeyAction::Save,
                 Focus::Cancel => return SettingsKeyAction::Cancel,
             }
@@ -1056,6 +1141,24 @@ fn create_logo_bitmap(
     }
 }
 
+fn data_open_rect() -> RectF {
+    RectF {
+        x: DATA_OPEN_X,
+        y: DATA_BUTTON_Y,
+        w: DATA_OPEN_W,
+        h: DATA_BUTTON_H,
+    }
+}
+
+fn data_copy_rect() -> RectF {
+    RectF {
+        x: DATA_COPY_X,
+        y: DATA_BUTTON_Y,
+        w: DATA_COPY_W,
+        h: DATA_BUTTON_H,
+    }
+}
+
 fn hit_test(x: i32, y: i32, scale: f32) -> Option<Hit> {
     let scale = scale.max(0.5);
     let px = x as f32 / scale;
@@ -1075,6 +1178,16 @@ fn hit_test(x: i32, y: i32, scale: f32) -> Option<Hit> {
     }
     if (RectF {
         x: CARD_X,
+        y: PROMPT_RESTORE_Y,
+        w: CARD_W,
+        h: CARD_H,
+    })
+    .contains(px, py)
+    {
+        return Some(Hit::PromptRestore);
+    }
+    if (RectF {
+        x: CARD_X,
         y: AUTOSAVE_Y,
         w: CARD_W,
         h: CARD_H,
@@ -1082,6 +1195,12 @@ fn hit_test(x: i32, y: i32, scale: f32) -> Option<Hit> {
     .contains(px, py)
     {
         return Some(Hit::Autosave);
+    }
+    if data_open_rect().contains(px, py) {
+        return Some(Hit::DataOpen);
+    }
+    if data_copy_rect().contains(px, py) {
+        return Some(Hit::DataCopy);
     }
     let cancel = RectF {
         x: WIDTH - 24.0 - BUTTON_W * 2.0 - 10.0,
@@ -1552,7 +1671,10 @@ mod tests {
     fn focus_cycles_through_controls_in_both_directions() {
         let mut focus = Focus::Autostart;
         for expected in [
+            Focus::PromptRestore,
             Focus::Autosave,
+            Focus::DataOpen,
+            Focus::DataCopy,
             Focus::Save,
             Focus::Cancel,
             Focus::Autostart,
@@ -1563,7 +1685,10 @@ mod tests {
         for expected in [
             Focus::Cancel,
             Focus::Save,
+            Focus::DataCopy,
+            Focus::DataOpen,
             Focus::Autosave,
+            Focus::PromptRestore,
             Focus::Autostart,
         ] {
             focus = focus.next(true);
@@ -1581,10 +1706,16 @@ mod tests {
                     scale,
                 )
             };
-            assert_eq!(at(100.0, 120.0), Some(Hit::Autostart));
-            assert_eq!(at(100.0, 250.0), Some(Hit::Autosave));
-            assert_eq!(at(360.0, 450.0), Some(Hit::Cancel));
-            assert_eq!(at(470.0, 450.0), Some(Hit::Save));
+            assert_eq!(at(100.0, 140.0), Some(Hit::Autostart));
+            assert_eq!(at(100.0, 255.0), Some(Hit::PromptRestore));
+            assert_eq!(at(100.0, 370.0), Some(Hit::Autosave));
+            assert_eq!(at(100.0, 470.0), None);
+            assert_eq!(at(400.0, 513.0), None);
+            assert_eq!(at(102.0, 513.0), Some(Hit::DataOpen));
+            assert_eq!(at(228.0, 513.0), Some(Hit::DataCopy));
+            assert_eq!(at(168.0, 513.0), None);
+            assert_eq!(at(362.0, 588.0), Some(Hit::Cancel));
+            assert_eq!(at(468.0, 588.0), Some(Hit::Save));
             assert_eq!(at(504.0, 34.0), Some(Hit::Close));
             assert_eq!(at(10.0, 10.0), None);
         }

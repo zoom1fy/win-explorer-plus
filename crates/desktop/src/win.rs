@@ -1,9 +1,14 @@
 //! Small Win32 helpers shared by the desktop modules.
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 
+use anyhow::anyhow;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, SetForegroundWindow};
+use windows::core::PCWSTR;
 
 /// NUL-terminated UTF-16 copy of `text`.
 pub fn wide(text: &str) -> Vec<u16> {
@@ -23,4 +28,34 @@ pub fn raw(window: HWND) -> isize {
 pub fn focus(window: HWND) -> bool {
     // SAFETY: `window` is an existing top-level window handle checked by the caller.
     unsafe { SetForegroundWindow(window).as_bool() }
+}
+
+/// Opens `path` with the shell's default handler (File Explorer for folders).
+pub fn open_path(path: &Path) -> anyhow::Result<()> {
+    let target = wide_os(path);
+    let operation = wide("open");
+    // SAFETY: both wide strings are NUL-terminated and outlive the synchronous
+    // call; ShellExecuteW does not retain the pointers.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        return Err(anyhow!("ShellExecuteW failed with code {code}"));
+    }
+    Ok(())
+}
+
+fn wide_os(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }

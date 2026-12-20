@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,12 +30,15 @@ use wxp_store::{FileAliasStore, FilePresetStore, FileSessionStore, Paths, Settin
 
 use crate::alias_tooltip::AliasTooltipHandle;
 use crate::autostart;
+use crate::clipboard;
 use crate::message_dialog;
 use crate::messages::{
-    WM_APP_NOTIFY, WM_APP_PALETTE_REFRESH, WM_APP_PROMPT_RESTORE, WM_APP_STATUS, WM_APP_TRAY,
+    WM_APP_NOTIFY, WM_APP_PALETTE_REFRESH, WM_APP_PROMPT_RESTORE, WM_APP_RESTORE_PROGRESS,
+    WM_APP_STATUS, WM_APP_TRAY,
 };
 use crate::monitor::{MonitorContext, MonitorHandle};
 use crate::palette::Palette;
+use crate::restore_progress::{RestoreProgressEvent, RestoreProgressWindow, progress_fraction};
 use crate::settings_window::{SettingsAction, SettingsKeyAction, SettingsWindow};
 use crate::status::set_status;
 use crate::tab_index::{
@@ -116,6 +119,9 @@ struct DesktopSink {
     hwnd: isize,
     client: Arc<ExplorerClient>,
     tab_index: TabIndex,
+    label: String,
+    total_tabs: usize,
+    completed_tabs: AtomicUsize,
 }
 
 impl DesktopSink {
@@ -123,6 +129,15 @@ impl DesktopSink {
         if let Err(error) = refresh_index(self.client.as_ref(), &self.tab_index) {
             tracing::debug!(%error, "restore: tab index refresh failed");
         }
+    }
+
+    fn post_progress(&self, detail: String, completed: usize) {
+        RestoreProgressEvent::Update {
+            title: format!("Restoring {}", self.label),
+            detail,
+            progress: progress_fraction(completed, self.total_tabs),
+        }
+        .post(self.hwnd);
     }
 }
 
@@ -133,6 +148,8 @@ impl RestoreSink for DesktopSink {
             self.hwnd,
             &format!("Restoring: window {}/{}", window + 1, total),
         );
+        let completed = self.completed_tabs.load(Ordering::Relaxed);
+        self.post_progress(format!("Window {}/{}", window + 1, total), completed);
     }
 
     fn window_opened(&self, _window: usize, _handle: WindowHandle) {
@@ -149,6 +166,14 @@ impl RestoreSink for DesktopSink {
                 tab + 1,
                 total
             ),
+        );
+        let completed = self
+            .completed_tabs
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        self.post_progress(
+            format!("Window {} — tab {}/{}", window + 1, tab + 1, total),
+            completed,
         );
         self.refresh_cache();
     }
@@ -197,6 +222,8 @@ pub struct App {
     show_settings_message: u32,
     tray: Tray,
     settings_window: Option<SettingsWindow>,
+    restore_progress: Option<RestoreProgressWindow>,
+    restore_progress_unavailable: bool,
     monitor: Option<MonitorHandle>,
     alias_tooltip: Option<AliasTooltipHandle>,
     tab_overlay: Option<TabOverlayHandle>,
@@ -233,6 +260,8 @@ impl App {
             show_settings_message,
             tray,
             settings_window: None,
+            restore_progress: None,
+            restore_progress_unavailable: false,
             monitor: None,
             alias_tooltip: None,
             tab_overlay: None,
@@ -343,6 +372,7 @@ impl App {
             self.hotkey_registered = false;
         }
         self.hide_palette();
+        self.close_restore_progress();
         if let Some(overlay) = self.tab_overlay.take() {
             overlay.stop();
         }
@@ -674,6 +704,8 @@ impl App {
             self.busy_notification();
             return;
         };
+        let total_tabs: usize = windows.iter().map(WindowSnapshot::tab_count).sum();
+        self.show_restore_progress(&format!("Restoring {label}"), "Preparing…", 0.0);
         let client = Arc::clone(&self.client);
         let status = Arc::clone(&self.status);
         let tab_index = Arc::clone(&self.tab_index);
@@ -689,10 +721,14 @@ impl App {
                 hwnd,
                 client: Arc::clone(&client),
                 tab_index,
+                label: label.clone(),
+                total_tabs,
+                completed_tabs: AtomicUsize::new(0),
             };
             let result = restore_windows(client.as_ref(), &windows, &policy, &sink);
-            let (text, warning) = match result {
+            let (title, text, warning) = match result {
                 Ok(report) if !report.has_failures() => (
+                    "Restore complete",
                     format!(
                         "{label}: restored {} window(s), {} tab(s)",
                         report.windows_ok, report.tabs_ok
@@ -710,6 +746,7 @@ impl App {
                         );
                     }
                     (
+                        "Restore finished with issues",
                         format!(
                             "{label}: restored {} window(s), {} tab(s) with {} issue(s)",
                             report.windows_ok,
@@ -719,8 +756,18 @@ impl App {
                         true,
                     )
                 }
-                Err(error) => (format!("{label}: restore failed: {error}"), true),
+                Err(error) => (
+                    "Restore failed",
+                    format!("{label}: restore failed: {error}"),
+                    true,
+                ),
             };
+            RestoreProgressEvent::Finished {
+                title: title.to_owned(),
+                detail: text.clone(),
+                warning,
+            }
+            .post(hwnd);
             notify(hwnd, APP_TITLE, &text, warning);
             set_status(&status, hwnd, &text);
         });
@@ -1362,6 +1409,7 @@ impl App {
             return;
         };
         let autostart_wanted = window.autostart_checked();
+        let prompt_restore_wanted = window.prompt_restore_checked();
         let autosave_wanted = window.autosave_checked();
 
         if autostart_wanted != autostart::is_enabled() {
@@ -1381,6 +1429,7 @@ impl App {
         }
 
         let mut settings = self.settings.clone();
+        settings.startup.prompt_restore = prompt_restore_wanted;
         settings.autosave.enabled = autosave_wanted;
         match wxp_store::save_settings(&self.paths, &settings) {
             Ok(saved) => {
@@ -1433,6 +1482,8 @@ impl App {
         match action {
             SettingsAction::Save => self.apply_settings_from_window(),
             SettingsAction::Cancel => self.close_settings_window(),
+            SettingsAction::OpenDataFolder => self.open_data_folder(),
+            SettingsAction::CopyDataPath => self.copy_data_path(),
             SettingsAction::None => {}
         }
     }
@@ -1448,13 +1499,110 @@ impl App {
         match action {
             SettingsKeyAction::Save => self.apply_settings_from_window(),
             SettingsKeyAction::Cancel => self.close_settings_window(),
+            SettingsKeyAction::OpenDataFolder => self.open_data_folder(),
+            SettingsKeyAction::CopyDataPath => self.copy_data_path(),
             SettingsKeyAction::None => {}
+        }
+    }
+
+    fn open_data_folder(&mut self) {
+        if let Err(error) = self.paths.ensure() {
+            self.show_error_dialog(&format!("Cannot open the data folder: {error}"));
+            return;
+        }
+        if let Err(error) = win::open_path(self.paths.root()) {
+            self.show_error_dialog(&format!("Cannot open the data folder: {error}"));
+        }
+    }
+
+    fn copy_data_path(&mut self) {
+        let path = self.paths.root().display().to_string();
+        match clipboard::copy_text(&path) {
+            Ok(()) => self
+                .tray
+                .notify(APP_TITLE, "Data folder path copied.", false),
+            Err(error) => {
+                self.show_error_dialog(&format!("Cannot copy the data folder path: {error}"))
+            }
         }
     }
 
     pub(crate) fn settings_set_dpi(&mut self, dpi: u32) {
         if let Some(window) = self.settings_window.as_mut() {
             window.set_dpi(dpi);
+        }
+    }
+
+    // ----- restore progress toast ----------------------------------------
+
+    fn ensure_restore_progress(&mut self) -> Option<&mut RestoreProgressWindow> {
+        if self.restore_progress_unavailable {
+            return None;
+        }
+        if self.restore_progress.is_none() {
+            let app_ptr: *mut App = self;
+            match RestoreProgressWindow::create(self, app_ptr) {
+                Ok(window) => self.restore_progress = Some(window),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to create the restore progress window");
+                    self.restore_progress_unavailable = true;
+                    return None;
+                }
+            }
+        }
+        self.restore_progress.as_mut()
+    }
+
+    fn show_restore_progress(&mut self, title: &str, detail: &str, progress: f32) {
+        if let Some(window) = self.ensure_restore_progress() {
+            window.update(title, detail, progress);
+        }
+    }
+
+    pub(crate) fn apply_restore_progress(&mut self, event: RestoreProgressEvent) {
+        match event {
+            RestoreProgressEvent::Update {
+                title,
+                detail,
+                progress,
+            } => {
+                if let Some(window) = self.ensure_restore_progress() {
+                    window.update(&title, &detail, progress);
+                }
+            }
+            RestoreProgressEvent::Finished {
+                title,
+                detail,
+                warning,
+            } => {
+                if let Some(window) = self.ensure_restore_progress() {
+                    window.finish(&title, &detail, warning);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore_progress_render(&mut self) {
+        if let Some(window) = self.restore_progress.as_mut() {
+            window.render();
+        }
+    }
+
+    pub(crate) fn restore_progress_set_dpi(&mut self, dpi: u32) {
+        if let Some(window) = self.restore_progress.as_mut() {
+            window.set_dpi(dpi);
+        }
+    }
+
+    pub(crate) fn hide_restore_progress(&mut self) {
+        if let Some(window) = self.restore_progress.as_mut() {
+            window.hide();
+        }
+    }
+
+    pub(crate) fn close_restore_progress(&mut self) {
+        if let Some(window) = self.restore_progress.take() {
+            window.destroy();
         }
     }
 
@@ -1585,6 +1733,12 @@ pub unsafe extern "system" fn tray_wnd_proc(
                 .notify(&payload.title, &payload.text, payload.warning);
             LRESULT(0)
         }
+        WM_APP_RESTORE_PROGRESS => {
+            // SAFETY: lParam is the pointer produced by `Box::into_raw(RestoreProgressEvent::post)`.
+            let event = unsafe { Box::from_raw(lparam.0 as *mut RestoreProgressEvent) };
+            app.apply_restore_progress(*event);
+            LRESULT(0)
+        }
         WM_APP_PROMPT_RESTORE => {
             app.maybe_prompt_restore();
             LRESULT(0)
@@ -1600,6 +1754,7 @@ pub unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            app.close_restore_progress();
             app.close_settings_window();
             app.shutdown();
             // SAFETY: destroys our tray window; WM_DESTROY posts WM_QUIT.
