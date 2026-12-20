@@ -31,6 +31,8 @@ mod folder_icon;
 mod message_dialog;
 mod messages;
 mod monitor;
+mod overlay_menu;
+mod overlay_menu_view;
 mod palette;
 mod restore_progress;
 mod settings_window;

@@ -42,6 +42,9 @@ UI Automation APIs, then restores them on demand.
 - **Tab strip overlay** — draws aliases, colors and native folder icons over the
   native Explorer tab strip without modifying Explorer. Tabs adapt to the window
   width and switch to a compact scrollable layout when there are many of them.
+  Right-click a tab for the Win11-style context menu (Rename alias..., Color,
+  Copy path); right-click elsewhere on the strip for New tab. Double-click a tab
+  to rename its alias inline (`Enter` saves, `Esc` cancels).
 - **Hover tooltip** — shows the full alias or truncated tab title after hovering
   over a tab.
 - **Custom UI** — palette, settings window and confirmation dialogs are native
@@ -86,7 +89,9 @@ $env:WXP_DATA_DIR = "$env:TEMP\wxp-check"
 | Palette | `Esc` | Close palette or cancel editing |
 | Overlay | Click / middle click | Switch to tab / close tab |
 | Overlay | `+` / wheel / `‹ ›` | Open tab / scroll compact tabs |
-| Overlay | Drag empty area / double click | Move Explorer window / maximize or restore |
+| Overlay | Right-click tab / strip | Tab context menu (rename, color, copy path, …) / New tab |
+| Overlay | Double-click tab | Rename alias inline (`Enter` save, `Esc` cancel) |
+| Overlay | Drag empty area / double click empty | Move Explorer window / maximize or restore |
 
 Right-click the tray icon for the main menu; left-click it to open settings.
 
@@ -149,9 +154,8 @@ docs/
 
 ## Current limitations
 
-- The tab strip overlay is a prototype: it has no right-click context menu or
-  accessibility layer yet, and multi-monitor/high-DPI setups have not been live
-  tested.
+- The tab strip overlay is a prototype: it has no accessibility layer yet, and
+  multi-monitor/high-DPI setups have not been live tested.
 - Native hover/scroll over the covered part of Explorer's tab strip is not
   available.
 - Windows 11 only.

@@ -36,15 +36,15 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1SolidColorBrush,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject,
-    IDWriteTextFormat,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
+    IDWriteInlineObject, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
@@ -65,34 +65,51 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GW_HWNDPREV, GWLP_HWNDPARENT, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, HWND_TOP, IDC_ARROW, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, LoadCursorW, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SYSCOMMAND, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
+    IDC_IBEAM, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW, SC_MAXIMIZE,
+    SC_RESTORE, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
+    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
-use wxp_core::{Explorer, PixelRect, TabColor, TabSlot, WindowHandle};
+use wxp_core::{
+    DomainError, Explorer, Location, MAX_LABEL_CHARS, PixelRect, TabColor, TabSlot, WindowHandle,
+    validate_alias,
+};
 use wxp_explorer::ExplorerClient;
 use wxp_store::Paths;
 
 use crate::folder_icon::{FolderIcon, FolderIcons};
-use crate::palette::system_uses_dark_theme;
+use crate::overlay_menu::{
+    OverlayMenuAction, color_menu_entries, general_menu_entries, tab_menu_entries,
+};
+use crate::overlay_menu_view::{
+    MenuAppearance, MenuClickResult, MenuOpenSpec, OVERLAY_MENU_CLASS, OverlayMenu,
+    cursor_work_area_and_scale,
+};
+use crate::palette::{accent_color, force_foreground, system_uses_dark_theme};
 use crate::tab_colors::{DEFAULT_FOLDER_RGB, color_rgb};
 use crate::tab_index::{
-    TabEntry, TabIndex, persist_aliases, refresh_index, remove_tab, set_active_tab,
+    TabEntry, TabIndex, persist_aliases, refresh_index, remove_tab, set_active_tab, set_tab_alias,
+    set_tab_color,
 };
 use crate::win;
 
 const OVERLAY_CLASS: &str = "WxpTabOverlay";
 const OVERLAY_TITLE: &str = "WinExplorer+ Tabs";
+const ALIAS_EDITOR_CLASS: &str = "WxpTabAliasEditor";
+const ALIAS_EDITOR_TITLE: &str = "WinExplorer+ Alias";
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const EMPTY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -133,6 +150,11 @@ const CLOSE_SIZE_DIP: f32 = 22.0;
 const SCROLL_BUTTON_STEP_DIP: f32 = 180.0;
 const WHEEL_STEP_DIP: f32 = 120.0;
 
+const EDITOR_MIN_WIDTH_DIP: f32 = 148.0;
+const EDITOR_PLACEHOLDER: &str = "Alias (empty clears)";
+const EDITOR_CARET_BLINK_MS: u32 = 530;
+const EDITOR_CARET_TIMER_ID: usize = 1;
+
 enum OverlayEvent {
     Geometry {
         window_raw: isize,
@@ -142,6 +164,9 @@ enum OverlayEvent {
     },
     Refresh {
         overlay_hwnd: Option<isize>,
+    },
+    FocusTarget {
+        target_raw: isize,
     },
 }
 
@@ -205,6 +230,82 @@ impl FloatRect {
 
     fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// Computes the screen rectangle of the inline alias editor from the overlay's
+/// placed rectangle and the tab's current bounds. The editor always stays
+/// inside the strip horizontally and is at least `EDITOR_MIN_WIDTH_DIP` wide.
+fn editor_rect(placed: PixelRect, tab: FloatRect, scale: f32) -> PixelRect {
+    let scale = scale.max(0.5);
+    let min_width = (EDITOR_MIN_WIDTH_DIP * scale).round() as i32;
+    let max_width = placed.w.max(1);
+    let width = (tab.w.round() as i32).max(min_width).min(max_width);
+    let tab_x = placed.x.saturating_add(tab.x.round() as i32);
+    let right_limit = placed.x.saturating_add(placed.w);
+    let x = tab_x.min(right_limit.saturating_sub(width)).max(placed.x);
+    PixelRect {
+        x,
+        y: placed.y,
+        w: width,
+        h: placed.h.max(1),
+    }
+}
+
+/// Inline alias editing buffer. Input is appended at the end and capped at
+/// `MAX_LABEL_CHARS`; control characters are rejected as they are typed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AliasEditBuffer {
+    text: String,
+}
+
+impl AliasEditBuffer {
+    fn new(initial: impl Into<String>) -> Self {
+        Self {
+            text: initial.into(),
+        }
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn push_char(&mut self, ch: char) -> bool {
+        if ch.is_control() || self.text.chars().count() >= MAX_LABEL_CHARS {
+            return false;
+        }
+        self.text.push(ch);
+        true
+    }
+
+    fn backspace(&mut self) -> bool {
+        self.text.pop().is_some()
+    }
+
+    /// Validates and trims the edited alias. Empty or whitespace-only input
+    /// commits `None` (clears the alias); invalid text returns a domain error.
+    fn commit(&self) -> Result<Option<String>, DomainError> {
+        let trimmed = self.text.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            validate_alias(trimmed).map(Some)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextMenuTarget {
+    Tab { index: u32 },
+    General,
+}
+
+impl ContextMenuTarget {
+    fn from_hit(hit: Hit) -> Self {
+        match hit {
+            Hit::Tab { index, .. } => Self::Tab { index },
+            Hit::Plus | Hit::Scroll(_) | Hit::Empty => Self::General,
+        }
     }
 }
 
@@ -1736,9 +1837,389 @@ fn create_format_with_family(
     }
 }
 
+enum EditorOutcome {
+    Cancel,
+    Save(Option<String>),
+}
+
+/// Everything needed to create a temporary inline alias editor for one tab.
+struct AliasEditorSpec {
+    overlay_hwnd: isize,
+    window: WindowHandle,
+    target: HWND,
+    target_raw: isize,
+    tab_index: u32,
+    location: Location,
+    initial_alias: String,
+    scale: f32,
+    dark: bool,
+    accent: (f32, f32, f32),
+    placed: PixelRect,
+}
+
+/// A small topmost popup that temporarily takes keyboard focus to edit a tab
+/// alias in place. It is the only overlay-related window that activates; its
+/// D2D surface and input handling live on the overlay thread.
+struct AliasEditor {
+    hwnd: HWND,
+    overlay_hwnd: isize,
+    window: WindowHandle,
+    target: HWND,
+    target_raw: isize,
+    tab_index: u32,
+    location: Location,
+    buffer: AliasEditBuffer,
+    pending_high: Option<u16>,
+    focus_acquired: bool,
+    focus_lost: bool,
+    caret_visible: bool,
+    caret_timer: bool,
+    scale: f32,
+    dark: bool,
+    accent: (f32, f32, f32),
+    placed: Option<PixelRect>,
+    target_size: (u32, u32),
+    text_format: Option<IDWriteTextFormat>,
+    render_target: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+}
+
+impl AliasEditor {
+    fn new(hwnd: HWND, spec: AliasEditorSpec) -> Self {
+        Self {
+            hwnd,
+            overlay_hwnd: spec.overlay_hwnd,
+            window: spec.window,
+            target: spec.target,
+            target_raw: spec.target_raw,
+            tab_index: spec.tab_index,
+            location: spec.location,
+            buffer: AliasEditBuffer::new(spec.initial_alias),
+            pending_high: None,
+            focus_acquired: false,
+            focus_lost: false,
+            caret_visible: true,
+            caret_timer: false,
+            scale: spec.scale,
+            dark: spec.dark,
+            accent: spec.accent,
+            placed: Some(spec.placed),
+            target_size: (0, 0),
+            text_format: None,
+            render_target: None,
+            brush: None,
+        }
+    }
+
+    fn invalidate(&self) {
+        // SAFETY: repaints our own live editor window.
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    /// Feeds one UTF-16 code unit from WM_CHAR, combining surrogate pairs so
+    /// non-BMP characters are accepted as a single `char`.
+    fn push_utf16(&mut self, unit: u16) -> bool {
+        if let Some(high) = self.pending_high.take() {
+            if (0xDC00..=0xDFFF).contains(&unit) {
+                let code =
+                    0x1_0000 + (((u32::from(high) - 0xD800) << 10) | (u32::from(unit) - 0xDC00));
+                return char::from_u32(code).is_some_and(|ch| self.buffer.push_char(ch));
+            }
+        }
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high = Some(unit);
+            return false;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            return false;
+        }
+        char::from_u32(u32::from(unit)).is_some_and(|ch| self.buffer.push_char(ch))
+    }
+
+    fn backspace(&mut self) -> bool {
+        self.pending_high = None;
+        self.buffer.backspace()
+    }
+
+    fn ensure_format(&mut self, factory: &IDWriteFactory) -> anyhow::Result<()> {
+        if self.text_format.is_none() {
+            self.text_format = Some(create_text_format(
+                factory,
+                "Segoe UI Variable Text",
+                Some("Segoe UI"),
+                12.5 * self.scale,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn create_target(&mut self, factory: &ID2D1Factory) -> anyhow::Result<()> {
+        let mut rect = RECT::default();
+        // SAFETY: valid window handle and out pointer.
+        unsafe { GetClientRect(self.hwnd, &mut rect) }.context("GetClientRect(alias editor)")?;
+        let size = D2D_SIZE_U {
+            width: (rect.right - rect.left).max(1) as u32,
+            height: (rect.bottom - rect.top).max(1) as u32,
+        };
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: self.hwnd,
+            pixelSize: size,
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        // SAFETY: the editor window is alive and both property structs are initialized.
+        let target = unsafe { factory.CreateHwndRenderTarget(&props, &hwnd_props) }
+            .context("CreateHwndRenderTarget(alias editor)")?;
+        self.render_target = Some(target);
+        self.target_size = (size.width, size.height);
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        factory: &ID2D1Factory,
+        write_factory: &IDWriteFactory,
+    ) -> anyhow::Result<()> {
+        self.ensure_format(write_factory)?;
+        if self.render_target.is_none() {
+            self.create_target(factory)?;
+            self.brush = None;
+        }
+        let Some(target) = self.render_target.clone() else {
+            return Ok(());
+        };
+        if self.brush.is_none() {
+            self.brush = Some(solid(&target, rgba(1.0, 1.0, 1.0, 1.0))?);
+        }
+        let mut rect = RECT::default();
+        // SAFETY: valid window handle and out pointer.
+        unsafe { GetClientRect(self.hwnd, &mut rect) }.context("GetClientRect(alias editor)")?;
+        let width = (rect.right - rect.left).max(1) as u32;
+        let height = (rect.bottom - rect.top).max(1) as u32;
+        if (width, height) != self.target_size {
+            let size = D2D_SIZE_U { width, height };
+            // SAFETY: resizes the editor's render target to its client area.
+            if unsafe { target.Resize(&size) }.is_ok() {
+                self.target_size = (width, height);
+            } else {
+                self.render_target = None;
+                self.brush = None;
+                self.target_size = (0, 0);
+                return Ok(());
+            }
+        }
+        let Some(format) = self.text_format.as_ref() else {
+            return Ok(());
+        };
+        let result = self.draw(&target, format, write_factory, width as f32, height as f32);
+        if result.is_err() {
+            self.render_target = None;
+            self.brush = None;
+            self.target_size = (0, 0);
+            self.invalidate();
+        }
+        Ok(())
+    }
+
+    fn draw(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        format: &IDWriteTextFormat,
+        write_factory: &IDWriteFactory,
+        width: f32,
+        height: f32,
+    ) -> windows::core::Result<()> {
+        let scale = self.scale.max(0.5);
+        let dark = self.dark;
+        let background = if dark {
+            rgba(0.16, 0.16, 0.16, 1.0)
+        } else {
+            rgba(0.98, 0.98, 0.98, 1.0)
+        };
+        // SAFETY: BeginDraw/EndDraw are paired on our live render target.
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&background));
+        }
+        let Some(brush) = self.brush.as_ref() else {
+            // SAFETY: pairs with BeginDraw above when no brush is available.
+            unsafe {
+                let _ = target.EndDraw(None, None);
+            }
+            return Ok(());
+        };
+        let text_color = if dark {
+            (0.97, 0.97, 0.97)
+        } else {
+            (0.09, 0.09, 0.09)
+        };
+        let muted = if dark {
+            (0.60, 0.60, 0.60)
+        } else {
+            (0.45, 0.45, 0.45)
+        };
+        let accent = self.accent;
+        set_brush_color(brush, rgba(accent.0, accent.1, accent.2, 1.0));
+        set_brush_opacity(brush, 1.0);
+        let border = rounded_rect(
+            1.5 * scale,
+            1.5 * scale,
+            (width - 1.5 * scale).max(2.0),
+            (height - 1.5 * scale).max(2.0),
+            6.0 * scale,
+        );
+        // SAFETY: draws the editor's focus border into our render target.
+        unsafe {
+            target.DrawRoundedRectangle(
+                &border,
+                brush,
+                (1.5 * scale).max(1.0),
+                None::<&ID2D1StrokeStyle>,
+            );
+        }
+
+        let pad_x = 9.0 * scale;
+        let text_rect = D2D_RECT_F {
+            left: pad_x,
+            top: 0.0,
+            right: (width - pad_x).max(pad_x + 1.0),
+            bottom: height,
+        };
+        let text = self.buffer.text();
+        if text.is_empty() {
+            set_brush_color(brush, rgba(muted.0, muted.1, muted.2, 1.0));
+            set_brush_opacity(brush, 1.0);
+            draw_text(target, EDITOR_PLACEHOLDER, format, &text_rect, brush);
+        } else {
+            set_brush_color(brush, rgba(text_color.0, text_color.1, text_color.2, 1.0));
+            set_brush_opacity(brush, 1.0);
+            draw_text(target, text, format, &text_rect, brush);
+        }
+
+        if self.caret_visible {
+            let measured = if text.is_empty() {
+                0.0
+            } else {
+                measure_text_width(write_factory, text, format, scale)
+            };
+            let max_x = (width - pad_x - 2.0 * scale).max(pad_x);
+            let caret_x = (pad_x + measured).min(max_x);
+            let caret_height = (height * 0.56).max(10.0 * scale).min(height - 8.0 * scale);
+            let caret_top = (height - caret_height) / 2.0;
+            set_brush_color(brush, rgba(text_color.0, text_color.1, text_color.2, 1.0));
+            set_brush_opacity(brush, 1.0);
+            // SAFETY: draws the caret rectangle into our render target.
+            unsafe {
+                target.FillRectangle(
+                    &D2D_RECT_F {
+                        left: caret_x,
+                        top: caret_top,
+                        right: caret_x + (1.5 * scale).max(1.0),
+                        bottom: caret_top + caret_height,
+                    },
+                    brush,
+                );
+            }
+        }
+        // SAFETY: pairs with BeginDraw above.
+        unsafe { target.EndDraw(None, None) }
+    }
+}
+
+impl Drop for AliasEditor {
+    fn drop(&mut self) {
+        // SAFETY: the editor window belongs to this thread; guard against an
+        // already-destroyed handle.
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                if self.caret_timer {
+                    let _ = KillTimer(Some(self.hwnd), EDITOR_CARET_TIMER_ID);
+                }
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn measure_text_width(
+    factory: &IDWriteFactory,
+    text: &str,
+    format: &IDWriteTextFormat,
+    scale: f32,
+) -> f32 {
+    let buffer = text.encode_utf16().collect::<Vec<u16>>();
+    // SAFETY: creates a temporary layout from live factories/formats and reads its metrics.
+    unsafe {
+        if let Ok(layout) = factory.CreateTextLayout(&buffer, format, 10_000.0, 100.0) {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                return metrics.widthIncludingTrailingWhitespace;
+            }
+        }
+    }
+    text.chars().count() as f32 * 7.0 * scale.max(0.5)
+}
+
+/// Finds an overlay by its own window handle. `OverlayApp::windows` stays
+/// keyed by the target Explorer window raw handle, so lookups that start from
+/// an overlay HWND must compare the stored handle instead of indexing the map.
+fn overlay_by_hwnd_in(
+    windows: &HashMap<isize, OverlayWindow>,
+    overlay_hwnd_raw: isize,
+) -> Option<&OverlayWindow> {
+    windows
+        .values()
+        .find(|overlay| win::raw(overlay.hwnd) == overlay_hwnd_raw)
+}
+
+fn overlay_by_hwnd_in_mut(
+    windows: &mut HashMap<isize, OverlayWindow>,
+    overlay_hwnd_raw: isize,
+) -> Option<&mut OverlayWindow> {
+    windows
+        .values_mut()
+        .find(|overlay| win::raw(overlay.hwnd) == overlay_hwnd_raw)
+}
+
+fn rect_matches(left: RECT, right: RECT) -> bool {
+    left.left == right.left
+        && left.top == right.top
+        && left.right == right.right
+        && left.bottom == right.bottom
+}
+
 struct DesiredOverlay {
     window: WindowHandle,
     tabs: Vec<TabEntry>,
+}
+
+/// Everything the custom context menu needs to execute its chosen action and
+/// to detect when the target/overlay it was opened for has moved or vanished.
+struct MenuContext {
+    overlay_hwnd_raw: isize,
+    target: HWND,
+    target_raw: isize,
+    target_rect: RECT,
+    menu_target: ContextMenuTarget,
+    entry: Option<TabEntry>,
+}
+
+struct ActiveMenu {
+    menu: OverlayMenu,
+    context: MenuContext,
 }
 
 struct OverlayApp {
@@ -1749,6 +2230,8 @@ struct OverlayApp {
     paths: Paths,
     windows: HashMap<isize, OverlayWindow>,
     desired: HashMap<isize, DesiredOverlay>,
+    editor: Option<AliasEditor>,
+    menu: Option<ActiveMenu>,
     hinstance: HINSTANCE,
     events_tx: Sender<OverlayEvent>,
     hover: OverlayHoverRegistry,
@@ -1762,6 +2245,8 @@ impl OverlayApp {
     /// Refreshes overlay state; returns `true` while motion or animation is
     /// active so the thread should poll at the faster tick rate.
     fn update(&mut self, now: Instant) -> bool {
+        self.maintain_editor();
+        self.maintain_menu();
         let mut busy = false;
         let hover_registry = Arc::clone(&self.hover);
         if now.saturating_duration_since(self.last_theme_check) >= THEME_CHECK_INTERVAL {
@@ -1774,6 +2259,13 @@ impl OverlayApp {
                     apply_dwm_attributes(overlay.hwnd, dark);
                     overlay.invalidate();
                     busy = true;
+                }
+                if let Some(active) = self.menu.as_mut() {
+                    active.menu.set_dark(dark);
+                }
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.dark = dark;
+                    editor.invalidate();
                 }
             }
         }
@@ -1814,7 +2306,9 @@ impl OverlayApp {
                 .filter(|raw| !live.contains(raw))
                 .collect();
             for raw in stale {
-                publish_overlay_hover(&hover_registry, raw, None);
+                if let Some(overlay) = self.windows.get(&raw) {
+                    publish_overlay_hover(&hover_registry, win::raw(overlay.hwnd), None);
+                }
                 self.windows.remove(&raw);
             }
             let mut desired = HashMap::with_capacity(by_window.len());
@@ -1827,7 +2321,12 @@ impl OverlayApp {
                 {
                     if let Some(overlay) = self.windows.get_mut(&raw) {
                         overlay.apply_tabs(tabs.clone(), now);
-                        publish_overlay_hover(&hover_registry, raw, overlay.hover_info());
+                        let overlay_hwnd_raw = win::raw(overlay.hwnd);
+                        publish_overlay_hover(
+                            &hover_registry,
+                            overlay_hwnd_raw,
+                            overlay.hover_info(),
+                        );
                         busy = true;
                     }
                 }
@@ -1860,7 +2359,8 @@ impl OverlayApp {
             }
             if let Some(overlay) = self.windows.get_mut(&raw) {
                 overlay.apply_tabs(tabs, now);
-                publish_overlay_hover(&hover_registry, raw, overlay.hover_info());
+                let overlay_hwnd_raw = win::raw(overlay.hwnd);
+                publish_overlay_hover(&hover_registry, overlay_hwnd_raw, overlay.hover_info());
             }
             busy = true;
         }
@@ -1878,8 +2378,9 @@ impl OverlayApp {
             let target = overlay.target;
             // SAFETY: handles are checked with IsWindow before use.
             if !unsafe { IsWindow(Some(target)) }.as_bool() || is_cloaked(target) {
+                let overlay_hwnd_raw = win::raw(overlay.hwnd);
                 gone.push(raw);
-                publish_overlay_hover(&hover_registry, raw, None);
+                publish_overlay_hover(&hover_registry, overlay_hwnd_raw, None);
                 continue;
             }
             let visible =
@@ -1889,7 +2390,8 @@ impl OverlayApp {
                     overlay.suspended = true;
                     overlay.hide();
                     overlay.clear_hover();
-                    publish_overlay_hover(&hover_registry, raw, None);
+                    let overlay_hwnd_raw = win::raw(overlay.hwnd);
+                    publish_overlay_hover(&hover_registry, overlay_hwnd_raw, None);
                     overlay.force_geometry = overlay.tab_view.is_none();
                 }
                 continue;
@@ -1964,7 +2466,8 @@ impl OverlayApp {
                     overlay.invalidate();
                 }
                 if overlay.hover_tab.is_some() {
-                    publish_overlay_hover(&hover_registry, raw, overlay.hover_info());
+                    let overlay_hwnd_raw = win::raw(overlay.hwnd);
+                    publish_overlay_hover(&hover_registry, overlay_hwnd_raw, overlay.hover_info());
                 }
                 if dw != 0 || dh != 0 {
                     overlay.force_geometry = true;
@@ -2112,7 +2615,12 @@ impl OverlayApp {
                         if dimensions_changed {
                             overlay.rebuild_layout(now, false, true);
                             let registry = Arc::clone(&self.hover);
-                            publish_overlay_hover(&registry, window_raw, overlay.hover_info());
+                            let overlay_hwnd_raw = win::raw(overlay.hwnd);
+                            publish_overlay_hover(
+                                &registry,
+                                overlay_hwnd_raw,
+                                overlay.hover_info(),
+                            );
                         }
                         tracing::debug!(
                             window = window_raw,
@@ -2135,17 +2643,26 @@ impl OverlayApp {
             }
             OverlayEvent::Refresh { overlay_hwnd } => {
                 if let Some(hwnd_raw) = overlay_hwnd {
-                    if let Some(overlay) = self
-                        .windows
-                        .values_mut()
-                        .find(|overlay| win::raw(overlay.hwnd) == hwnd_raw)
-                    {
+                    if let Some(overlay) = self.overlay_by_hwnd_mut(hwnd_raw) {
                         overlay.pending_add = false;
                         overlay.invalidate();
                     }
                 }
             }
+            OverlayEvent::FocusTarget { target_raw } => {
+                if self.editor.is_none() && self.menu.is_none() {
+                    restore_target_focus(target_raw);
+                }
+            }
         }
+    }
+
+    fn overlay_by_hwnd(&self, overlay_hwnd_raw: isize) -> Option<&OverlayWindow> {
+        overlay_by_hwnd_in(&self.windows, overlay_hwnd_raw)
+    }
+
+    fn overlay_by_hwnd_mut(&mut self, overlay_hwnd_raw: isize) -> Option<&mut OverlayWindow> {
+        overlay_by_hwnd_in_mut(&mut self.windows, overlay_hwnd_raw)
     }
 
     fn create_overlay(&mut self, window: WindowHandle) -> anyhow::Result<()> {
@@ -2220,13 +2737,600 @@ impl OverlayApp {
         }
     }
 
-    fn handle_mouse_move(&mut self, hwnd: HWND, x: i32, y: i32) {
-        let registry = Arc::clone(&self.hover);
-        let Some(overlay) = self
-            .windows
-            .values_mut()
-            .find(|overlay| overlay.hwnd == hwnd)
+    fn render_menu(&mut self, hwnd: HWND) {
+        let factory = self.factory.clone();
+        let write_factory = self.write_factory.clone();
+        let Some(active) = self.menu.as_mut() else {
+            return;
+        };
+        if let Err(error) = active.menu.render(hwnd, &factory, &write_factory) {
+            tracing::debug!(%error, "tab overlay: context menu render failed");
+        }
+    }
+
+    fn render_editor(&mut self, hwnd: HWND) {
+        let factory = self.factory.clone();
+        let write_factory = self.write_factory.clone();
+        let Some(editor) = self.editor.as_mut().filter(|editor| editor.hwnd == hwnd) else {
+            return;
+        };
+        if let Err(error) = editor.render(&factory, &write_factory) {
+            tracing::debug!(%error, "tab overlay: alias editor render failed");
+        }
+    }
+
+    fn handle_right_click(&mut self, hwnd: HWND, x: i32, y: i32) {
+        let mut cursor = POINT::default();
+        // SAFETY: valid out pointer.
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            return;
+        }
+        self.show_context_menu(hwnd, cursor, Some(POINT { x, y }));
+    }
+
+    fn handle_context_menu(&mut self, hwnd: HWND, screen: POINT) {
+        self.show_context_menu(hwnd, screen, None);
+    }
+
+    fn show_context_menu(&mut self, hwnd: HWND, screen: POINT, client: Option<POINT>) {
+        if self.editor.is_some() {
+            self.finish_editor(false, false);
+        }
+        if self.menu.is_some() {
+            self.close_menu(false);
+        }
+        let overlay_hwnd_raw = win::raw(hwnd);
+        let Some((target, target_raw, target_rect, menu_target, entry)) =
+            self.overlay_by_hwnd(overlay_hwnd_raw).and_then(|overlay| {
+                let placed = overlay.placed?;
+                let local = client.unwrap_or(POINT {
+                    x: screen.x - placed.x,
+                    y: screen.y - placed.y,
+                });
+                let hit = overlay.hit_test(local.x, local.y);
+                let menu_target = ContextMenuTarget::from_hit(hit);
+                let entry = match menu_target {
+                    ContextMenuTarget::Tab { index } => overlay
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.tab_index == index)
+                        .cloned(),
+                    ContextMenuTarget::General => None,
+                };
+                let (menu_target, entry) = match (menu_target, entry) {
+                    (ContextMenuTarget::Tab { index }, Some(entry)) => {
+                        (ContextMenuTarget::Tab { index }, Some(entry))
+                    }
+                    _ => (ContextMenuTarget::General, None),
+                };
+                Some((
+                    overlay.target,
+                    overlay.target_raw,
+                    overlay.target_rect,
+                    menu_target,
+                    entry,
+                ))
+            })
         else {
+            return;
+        };
+        if let Some(overlay) = self.overlay_by_hwnd_mut(overlay_hwnd_raw) {
+            overlay.clear_hover();
+            overlay.tracking_mouse = false;
+            overlay.last_pointer = None;
+            overlay.invalidate();
+        }
+        publish_overlay_hover(&self.hover, overlay_hwnd_raw, None);
+        let current_color = entry.as_ref().and_then(|tab| tab.color);
+        let (entries, submenu_entries) = match menu_target {
+            ContextMenuTarget::Tab { .. } => (
+                tab_menu_entries(current_color),
+                color_menu_entries(current_color),
+            ),
+            ContextMenuTarget::General => (general_menu_entries(), Vec::new()),
+        };
+        let (work_area, scale) = cursor_work_area_and_scale(screen);
+        let appearance = MenuAppearance {
+            scale,
+            dark: system_uses_dark_theme(),
+            accent: accent_color(),
+            work_area,
+        };
+        let spec = MenuOpenSpec {
+            app_ptr: self as *mut OverlayApp as *const c_void,
+            hinstance: self.hinstance,
+            entries,
+            submenu_entries,
+            cursor: (screen.x, screen.y),
+            appearance,
+        };
+        let menu = match OverlayMenu::open(spec) {
+            Ok(menu) => menu,
+            Err(error) => {
+                tracing::warn!(%error, window = target_raw, "tab overlay: cannot open context menu");
+                return;
+            }
+        };
+        self.menu = Some(ActiveMenu {
+            menu,
+            context: MenuContext {
+                overlay_hwnd_raw,
+                target,
+                target_raw,
+                target_rect,
+                menu_target,
+                entry,
+            },
+        });
+        if let Some(active) = self.menu.as_mut() {
+            active.menu.show();
+        }
+    }
+
+    fn menu_mouse_move(&mut self, hwnd: HWND, x: i32, y: i32) {
+        if let Some(active) = self.menu.as_mut() {
+            active.menu.pointer_moved(hwnd, x, y);
+        }
+    }
+
+    fn menu_left_up(&mut self, hwnd: HWND, x: i32, y: i32) {
+        let result = self
+            .menu
+            .as_mut()
+            .map(|active| active.menu.click(hwnd, x, y))
+            .unwrap_or(MenuClickResult::None);
+        match result {
+            MenuClickResult::None => {}
+            MenuClickResult::Dismiss => {
+                self.close_menu(true);
+            }
+            MenuClickResult::Execute(action) => self.finish_menu_action(action),
+        }
+    }
+
+    fn menu_key(&mut self, hwnd: HWND, vk: u32) {
+        let result = self
+            .menu
+            .as_mut()
+            .map(|active| active.menu.key(hwnd, vk))
+            .unwrap_or(MenuClickResult::None);
+        match result {
+            MenuClickResult::None => {}
+            MenuClickResult::Dismiss => {
+                self.close_menu(true);
+            }
+            MenuClickResult::Execute(action) => self.finish_menu_action(action),
+        }
+    }
+
+    fn menu_activate(&mut self, hwnd: HWND, active: bool) {
+        let should_close = self
+            .menu
+            .as_mut()
+            .is_some_and(|active_menu| active_menu.menu.activation_changed(hwnd, active));
+        if should_close {
+            self.close_menu(false);
+        }
+    }
+
+    fn menu_kill_focus(&mut self, hwnd: HWND) {
+        let should_close = self
+            .menu
+            .as_mut()
+            .is_some_and(|active_menu| active_menu.menu.activation_changed(hwnd, false));
+        if should_close {
+            self.close_menu(false);
+        }
+    }
+
+    fn menu_is_submenu(&self, hwnd: HWND) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|active| active.menu.is_submenu(hwnd))
+    }
+
+    fn menu_close_request(&mut self, hwnd: HWND) {
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|active| active.menu.is_submenu(hwnd))
+        {
+            return;
+        }
+        self.close_menu(true);
+    }
+
+    fn menu_dpi_changed(&mut self) {
+        self.close_menu(false);
+    }
+
+    fn close_menu(&mut self, restore_focus: bool) -> Option<MenuContext> {
+        let ActiveMenu { menu, context } = self.menu.take()?;
+        drop(menu);
+        if restore_focus {
+            restore_target_focus(context.target_raw);
+        }
+        Some(context)
+    }
+
+    fn finish_menu_action(&mut self, action: OverlayMenuAction) {
+        let Some(context) = self.close_menu(false) else {
+            return;
+        };
+        if !matches!(action, OverlayMenuAction::RenameAlias) {
+            restore_target_focus(context.target_raw);
+        }
+        self.execute_menu_action(context, action);
+    }
+
+    fn maintain_menu(&mut self) {
+        let Some(active) = self.menu.as_ref() else {
+            return;
+        };
+        let alive = active.menu.windows_alive();
+        let target = active.context.target;
+        let overlay_hwnd_raw = active.context.overlay_hwnd_raw;
+        let anchor_rect = active.context.target_rect;
+        // SAFETY: predicates accept any handle and return false for invalid ones.
+        let target_ok = unsafe { IsWindow(Some(target)) }.as_bool()
+            && unsafe { IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool() }
+            && !is_cloaked(target);
+        if !alive || !target_ok {
+            self.close_menu(false);
+            return;
+        }
+        if self.editor.is_some() {
+            self.close_menu(false);
+            return;
+        }
+        let overlay_ok = self
+            .overlay_by_hwnd(overlay_hwnd_raw)
+            .is_some_and(|overlay| {
+                !overlay.suspended
+                    && overlay.placed.is_some()
+                    && rect_matches(overlay.target_rect, anchor_rect)
+            });
+        if !overlay_ok {
+            self.close_menu(false);
+        }
+    }
+
+    fn execute_menu_action(&mut self, context: MenuContext, action: OverlayMenuAction) {
+        let MenuContext {
+            overlay_hwnd_raw,
+            target_raw,
+            menu_target,
+            entry,
+            ..
+        } = context;
+        match action {
+            OverlayMenuAction::RenameAlias => {
+                if let ContextMenuTarget::Tab { index } = menu_target {
+                    self.start_alias_edit(win::hwnd(overlay_hwnd_raw), index);
+                }
+            }
+            OverlayMenuAction::SetColor(color) => {
+                let Some(tab) = entry.as_ref() else {
+                    return;
+                };
+                self.apply_tab_color(overlay_hwnd_raw, tab, color);
+            }
+            OverlayMenuAction::CopyPath => {
+                let Some(tab) = entry.as_ref() else {
+                    return;
+                };
+                let path = tab.location.as_navigate_arg();
+                if let Err(error) = crate::clipboard::copy_text(path.as_ref()) {
+                    tracing::warn!(
+                        %error,
+                        window = target_raw,
+                        index = tab.tab_index,
+                        "tab overlay: copy path failed"
+                    );
+                }
+            }
+            OverlayMenuAction::NewTab => self.open_tab(overlay_hwnd_raw, target_raw),
+        }
+    }
+
+    fn apply_tab_color(
+        &mut self,
+        overlay_hwnd_raw: isize,
+        tab: &TabEntry,
+        color: Option<TabColor>,
+    ) {
+        let updated = set_tab_color(
+            &self.tab_index,
+            tab.window,
+            tab.tab_index,
+            &tab.location,
+            color,
+        );
+        if updated {
+            persist_aliases(&self.paths, &self.tab_index);
+        } else {
+            tracing::warn!(
+                window = %tab.window,
+                index = tab.tab_index,
+                "tab overlay: color change target tab no longer exists"
+            );
+        }
+        self.invalidate_overlay_hwnd(overlay_hwnd_raw);
+    }
+
+    fn invalidate_overlay_hwnd(&self, overlay_hwnd_raw: isize) {
+        if let Some(overlay) = self.overlay_by_hwnd(overlay_hwnd_raw) {
+            overlay.invalidate();
+        }
+    }
+
+    fn start_alias_edit(&mut self, overlay_hwnd: HWND, tab_index: u32) {
+        if self.menu.is_some() {
+            self.close_menu(false);
+        }
+        if self.editor.is_some() {
+            self.finish_editor(false, false);
+        }
+        let overlay_hwnd_raw = win::raw(overlay_hwnd);
+        let Some((placed, target, target_raw, scale, dark, visual_bounds, entry)) =
+            self.overlay_by_hwnd(overlay_hwnd_raw).and_then(|overlay| {
+                let placed = overlay.placed?;
+                let visual = overlay
+                    .layout
+                    .iter()
+                    .find(|visual| visual.tab_index == tab_index)?;
+                let entry = overlay
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.tab_index == tab_index)?
+                    .clone();
+                Some((
+                    placed,
+                    overlay.target,
+                    overlay.target_raw,
+                    overlay.scale,
+                    overlay.dark,
+                    visual.bounds,
+                    entry,
+                ))
+            })
+        else {
+            return;
+        };
+        let rect = editor_rect(placed, visual_bounds, scale);
+        if let Some(overlay) = self.overlay_by_hwnd_mut(overlay_hwnd_raw) {
+            overlay.clear_hover();
+            overlay.tracking_mouse = false;
+            overlay.last_pointer = None;
+            overlay.invalidate();
+        }
+        publish_overlay_hover(&self.hover, overlay_hwnd_raw, None);
+        let class_name = win::wide(ALIAS_EDITOR_CLASS);
+        let title = win::wide(ALIAS_EDITOR_TITLE);
+        let app_ptr: *mut OverlayApp = self;
+        // SAFETY: creates a hidden topmost tool popup owned by this thread; the
+        // OverlayApp pointer is stored through WM_NCCREATE before it is used.
+        let editor_hwnd = match unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                None,
+                None,
+                Some(self.hinstance),
+                Some(app_ptr as *const c_void),
+            )
+        } {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                tracing::warn!(%error, window = target_raw, "tab overlay: cannot create alias editor");
+                return;
+            }
+        };
+        let spec = AliasEditorSpec {
+            overlay_hwnd: overlay_hwnd_raw,
+            window: entry.window,
+            target,
+            target_raw,
+            tab_index,
+            location: entry.location.clone(),
+            initial_alias: entry.alias.clone().unwrap_or_default(),
+            scale,
+            dark,
+            accent: accent_color(),
+            placed: rect,
+        };
+        let mut editor = AliasEditor::new(editor_hwnd, spec);
+        // SAFETY: installs a caret blink timer for our own editor window.
+        let timer = unsafe {
+            SetTimer(
+                Some(editor_hwnd),
+                EDITOR_CARET_TIMER_ID,
+                EDITOR_CARET_BLINK_MS,
+                None,
+            )
+        };
+        editor.caret_timer = timer != 0;
+        self.editor = Some(editor);
+        // SAFETY: shows/repositions our own editor window as topmost.
+        let _ = unsafe {
+            SetWindowPos(
+                editor_hwnd,
+                Some(HWND_TOPMOST),
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                SWP_SHOWWINDOW,
+            )
+        };
+        force_foreground(editor_hwnd);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.caret_visible = true;
+            editor.invalidate();
+        }
+        tracing::debug!(
+            window = target_raw,
+            index = tab_index,
+            "tab overlay: alias editor opened"
+        );
+    }
+
+    fn editor_input_char(&mut self, hwnd: HWND, unit: u32) {
+        let Some(editor) = self.editor.as_mut().filter(|editor| editor.hwnd == hwnd) else {
+            return;
+        };
+        if unit > u32::from(u16::MAX) {
+            return;
+        }
+        if editor.push_utf16(unit as u16) {
+            editor.caret_visible = true;
+            editor.invalidate();
+        }
+    }
+
+    fn editor_key(&mut self, hwnd: HWND, vk: u32) {
+        if !self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.hwnd == hwnd)
+        {
+            return;
+        }
+        if vk == u32::from(VK_RETURN.0) {
+            self.finish_editor(true, true);
+        } else if vk == u32::from(VK_ESCAPE.0) {
+            self.finish_editor(false, true);
+        } else if vk == u32::from(VK_BACK.0) {
+            if let Some(editor) = self.editor.as_mut().filter(|editor| editor.hwnd == hwnd) {
+                if editor.backspace() {
+                    editor.caret_visible = true;
+                    editor.invalidate();
+                }
+            }
+        }
+    }
+
+    fn finish_editor(&mut self, save: bool, restore_focus: bool) {
+        if self.editor.is_none() {
+            return;
+        }
+        let outcome = if save {
+            let result = self.editor.as_ref().map(|editor| editor.buffer.commit());
+            match result {
+                Some(Ok(alias)) => EditorOutcome::Save(alias),
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "tab overlay: alias rejected");
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.caret_visible = true;
+                        editor.invalidate();
+                    }
+                    return;
+                }
+                None => return,
+            }
+        } else {
+            EditorOutcome::Cancel
+        };
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let overlay_hwnd_raw = editor.overlay_hwnd;
+        let window = editor.window;
+        let tab_index = editor.tab_index;
+        let location = editor.location.clone();
+        let target_raw = editor.target_raw;
+        drop(editor);
+        if let EditorOutcome::Save(alias) = outcome {
+            let updated = set_tab_alias(&self.tab_index, window, tab_index, &location, alias);
+            if updated {
+                persist_aliases(&self.paths, &self.tab_index);
+            } else {
+                tracing::warn!(
+                    window = %window,
+                    index = tab_index,
+                    "tab overlay: alias target tab no longer exists"
+                );
+            }
+            self.invalidate_overlay_hwnd(overlay_hwnd_raw);
+        }
+        if restore_focus {
+            restore_target_focus(target_raw);
+        }
+    }
+
+    fn maintain_editor(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let hwnd = editor.hwnd;
+        let target = editor.target;
+        let overlay_hwnd_raw = editor.overlay_hwnd;
+        let tab_index = editor.tab_index;
+        // SAFETY: predicates accept any handle and return false for invalid ones.
+        let alive = unsafe { IsWindow(Some(hwnd)) }.as_bool();
+        if !alive {
+            self.editor = None;
+            return;
+        }
+        if editor.focus_lost {
+            self.finish_editor(false, false);
+            return;
+        }
+        // SAFETY: visibility predicates accept any handle; target was live when
+        // the editor opened and is revalidated every tick.
+        let target_ok = unsafe { IsWindow(Some(target)) }.as_bool()
+            && unsafe { IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool() }
+            && !is_cloaked(target);
+        if !target_ok || self.overlay_by_hwnd(overlay_hwnd_raw).is_none() {
+            self.finish_editor(false, false);
+            return;
+        }
+        let Some(desired) = self.editor_rect_for(overlay_hwnd_raw, tab_index) else {
+            self.finish_editor(false, false);
+            return;
+        };
+        if let Some(editor) = self.editor.as_mut() {
+            if editor.placed == Some(desired) {
+                return;
+            }
+            // SAFETY: repositions our own topmost editor window without activating it.
+            let _ = unsafe {
+                SetWindowPos(
+                    editor.hwnd,
+                    Some(HWND_TOPMOST),
+                    desired.x,
+                    desired.y,
+                    desired.w,
+                    desired.h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            };
+            editor.placed = Some(desired);
+        }
+    }
+
+    fn editor_rect_for(&self, overlay_hwnd_raw: isize, tab_index: u32) -> Option<PixelRect> {
+        let overlay = self.overlay_by_hwnd(overlay_hwnd_raw)?;
+        let placed = overlay.placed?;
+        let visual = overlay
+            .layout
+            .iter()
+            .find(|visual| visual.tab_index == tab_index)?;
+        Some(editor_rect(placed, visual.bounds, overlay.scale))
+    }
+
+    fn handle_mouse_move(&mut self, hwnd: HWND, x: i32, y: i32) {
+        if self.menu.is_some() {
+            return;
+        }
+        let registry = Arc::clone(&self.hover);
+        let Some(overlay) = self.overlay_by_hwnd_mut(win::raw(hwnd)) else {
             return;
         };
         overlay.last_pointer = Some((x, y));
@@ -2250,11 +3354,7 @@ impl OverlayApp {
 
     fn handle_mouse_leave(&mut self, hwnd: HWND) {
         let registry = Arc::clone(&self.hover);
-        let Some(overlay) = self
-            .windows
-            .values_mut()
-            .find(|overlay| overlay.hwnd == hwnd)
-        else {
+        let Some(overlay) = self.overlay_by_hwnd_mut(win::raw(hwnd)) else {
             return;
         };
         overlay.tracking_mouse = false;
@@ -2271,17 +3371,20 @@ impl OverlayApp {
     }
 
     fn handle_left_down(&mut self, hwnd: HWND, x: i32, y: i32) {
-        let Some(overlay) = self
-            .windows
-            .values_mut()
-            .find(|overlay| overlay.hwnd == hwnd)
-        else {
+        if self.menu.is_some() {
+            self.close_menu(false);
+            return;
+        }
+        if self.editor.is_some() {
+            self.finish_editor(false, false);
+        }
+        let Some(overlay) = self.overlay_by_hwnd_mut(win::raw(hwnd)) else {
             return;
         };
         let hit = overlay.hit_test(x, y);
         let target_raw = overlay.target_raw;
         let target = overlay.target;
-        let overlay_raw = win::raw(hwnd);
+        let overlay_hwnd_raw = win::raw(hwnd);
         let active = match hit {
             Hit::Tab {
                 index,
@@ -2306,8 +3409,8 @@ impl OverlayApp {
                     self.select_tab(target_raw, index);
                 }
             }
-            Hit::Plus => self.open_tab(overlay_raw, target_raw),
-            Hit::Scroll(direction) => self.scroll_overlay(overlay_raw, direction),
+            Hit::Plus => self.open_tab(overlay_hwnd_raw, target_raw),
+            Hit::Scroll(direction) => self.scroll_overlay(overlay_hwnd_raw, direction),
             Hit::Empty => {
                 let mut cursor = POINT::default();
                 // SAFETY: valid out pointer.
@@ -2331,14 +3434,10 @@ impl OverlayApp {
         }
     }
 
-    fn scroll_overlay(&mut self, overlay_raw: isize, direction: i32) {
+    fn scroll_overlay(&mut self, overlay_hwnd_raw: isize, direction: i32) {
         let now = Instant::now();
         let registry = Arc::clone(&self.hover);
-        if let Some(overlay) = self
-            .windows
-            .values_mut()
-            .find(|overlay| win::raw(overlay.hwnd) == overlay_raw)
-        {
+        if let Some(overlay) = self.overlay_by_hwnd_mut(overlay_hwnd_raw) {
             let scale = overlay.scale;
             overlay.scroll_by(direction as f32 * SCROLL_BUTTON_STEP_DIP * scale, now);
             if let Some((x, y)) = overlay.last_pointer {
@@ -2347,18 +3446,17 @@ impl OverlayApp {
                 }
             }
             overlay.invalidate();
-            publish_overlay_hover(&registry, overlay_raw, overlay.hover_info());
+            publish_overlay_hover(&registry, overlay_hwnd_raw, overlay.hover_info());
         }
     }
 
     fn handle_mouse_wheel(&mut self, hwnd: HWND, delta: i16) {
+        if self.menu.is_some() {
+            return;
+        }
         let now = Instant::now();
         let registry = Arc::clone(&self.hover);
-        let Some(overlay) = self
-            .windows
-            .values_mut()
-            .find(|overlay| overlay.hwnd == hwnd)
-        else {
+        let Some(overlay) = self.overlay_by_hwnd_mut(win::raw(hwnd)) else {
             return;
         };
         if !overlay.overflow || delta == 0 {
@@ -2376,11 +3474,14 @@ impl OverlayApp {
     }
 
     fn handle_middle_down(&mut self, hwnd: HWND, x: i32, y: i32) {
-        let Some(overlay) = self
-            .windows
-            .values_mut()
-            .find(|overlay| overlay.hwnd == hwnd)
-        else {
+        if self.menu.is_some() {
+            self.close_menu(false);
+            return;
+        }
+        if self.editor.is_some() {
+            self.finish_editor(false, false);
+        }
+        let Some(overlay) = self.overlay_by_hwnd_mut(win::raw(hwnd)) else {
             return;
         };
         let hit = overlay.hit_test(x, y);
@@ -2391,26 +3492,35 @@ impl OverlayApp {
     }
 
     fn handle_left_double_click(&mut self, hwnd: HWND, x: i32, y: i32) {
-        let Some(overlay) = self
-            .windows
-            .values_mut()
-            .find(|overlay| overlay.hwnd == hwnd)
+        if self.menu.is_some() {
+            self.close_menu(false);
+            return;
+        }
+        let Some((hit, target)) = self
+            .overlay_by_hwnd(win::raw(hwnd))
+            .map(|overlay| (overlay.hit_test(x, y), overlay.target))
         else {
             return;
         };
-        if overlay.hit_test(x, y) == Hit::Empty {
-            let target = overlay.target;
-            // SAFETY: queries/toggles the live Explorer window asynchronously.
-            let zoomed = unsafe { IsZoomed(target).as_bool() };
-            let command = if zoomed { SC_RESTORE } else { SC_MAXIMIZE };
-            let _ = unsafe {
-                PostMessageW(
-                    Some(target),
-                    WM_SYSCOMMAND,
-                    WPARAM(command as usize),
-                    LPARAM(0),
-                )
-            };
+        match hit {
+            Hit::Tab {
+                index,
+                close: false,
+            } => self.start_alias_edit(hwnd, index),
+            Hit::Empty => {
+                // SAFETY: queries/toggles the live Explorer window asynchronously.
+                let zoomed = unsafe { IsZoomed(target).as_bool() };
+                let command = if zoomed { SC_RESTORE } else { SC_MAXIMIZE };
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(target),
+                        WM_SYSCOMMAND,
+                        WPARAM(command as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
+            Hit::Tab { .. } | Hit::Plus | Hit::Scroll(_) => {}
         }
     }
 
@@ -2432,7 +3542,9 @@ impl OverlayApp {
             };
             match client.activate(slot) {
                 Ok(()) => {
-                    let _ = win::focus(win::hwnd(target_raw));
+                    // Focus is restored on the overlay thread after activation
+                    // so a newly opened inline alias editor is not defocused.
+                    let _ = tx.send(OverlayEvent::FocusTarget { target_raw });
                 }
                 Err(error) => {
                     tracing::warn!(%error, window = %window, index = tab_index, "tab overlay: activate failed");
@@ -2469,12 +3581,8 @@ impl OverlayApp {
         });
     }
 
-    fn open_tab(&mut self, overlay_raw: isize, target_raw: isize) {
-        let Some(overlay) = self
-            .windows
-            .values_mut()
-            .find(|overlay| win::raw(overlay.hwnd) == overlay_raw)
-        else {
+    fn open_tab(&mut self, overlay_hwnd_raw: isize, target_raw: isize) {
+        let Some(overlay) = self.overlay_by_hwnd_mut(overlay_hwnd_raw) else {
             return;
         };
         if overlay.pending_add {
@@ -2488,7 +3596,7 @@ impl OverlayApp {
         thread::spawn(move || {
             let Some(window) = WindowHandle::new(target_raw) else {
                 let _ = tx.send(OverlayEvent::Refresh {
-                    overlay_hwnd: Some(overlay_raw),
+                    overlay_hwnd: Some(overlay_hwnd_raw),
                 });
                 return;
             };
@@ -2501,7 +3609,7 @@ impl OverlayApp {
                 }
             }
             let _ = tx.send(OverlayEvent::Refresh {
-                overlay_hwnd: Some(overlay_raw),
+                overlay_hwnd: Some(overlay_hwnd_raw),
             });
         });
     }
@@ -2589,6 +3697,50 @@ fn run(
         tracing::warn!("tab overlay: RegisterClassExW failed");
         return;
     }
+    let editor_class_name = win::wide(ALIAS_EDITOR_CLASS);
+    let editor_wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(alias_editor_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: crate::app_icon::large(),
+        // SAFETY: IDC_IBEAM is a shared system cursor.
+        hCursor: unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap_or_default(),
+        hbrBackground: Default::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: PCWSTR(editor_class_name.as_ptr()),
+        hIconSm: crate::app_icon::small(),
+    };
+    // SAFETY: `editor_wc` is fully initialized with cbSize and a valid class name.
+    let editor_atom = unsafe { RegisterClassExW(&editor_wc) };
+    if editor_atom == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+        tracing::warn!("tab overlay: RegisterClassExW(alias editor) failed");
+        return;
+    }
+    let menu_class_name = win::wide(OVERLAY_MENU_CLASS);
+    let menu_wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(overlay_menu_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: crate::app_icon::large(),
+        // SAFETY: IDC_ARROW is a shared system cursor.
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        hbrBackground: Default::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: PCWSTR(menu_class_name.as_ptr()),
+        hIconSm: crate::app_icon::small(),
+    };
+    // SAFETY: `menu_wc` is fully initialized with cbSize and a valid class name.
+    let menu_atom = unsafe { RegisterClassExW(&menu_wc) };
+    if menu_atom == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+        tracing::warn!("tab overlay: RegisterClassExW(context menu) failed");
+        return;
+    }
     // SAFETY: creates the single-threaded D2D factory.
     let factory = match unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) } {
         Ok(factory) => factory,
@@ -2620,6 +3772,8 @@ fn run(
         paths,
         windows: HashMap::new(),
         desired: HashMap::new(),
+        editor: None,
+        menu: None,
         hinstance,
         events_tx,
         hover,
@@ -2662,7 +3816,11 @@ fn run(
         };
         timer.sleep(delay);
     }
-    // Destroying the map destroys all overlay windows while `app` is still alive.
+    // Destroying the menu, editor and overlays while `app` is still alive keeps
+    // their window procedures from observing a dangling pointer.
+    app.menu = None;
+    app.menu = None;
+    app.editor = None;
     app.windows.clear();
 }
 
@@ -2816,6 +3974,251 @@ fn place_above_target(target: HWND, overlay: HWND) {
     };
 }
 
+fn restore_target_focus(target_raw: isize) {
+    let Some(window) = WindowHandle::new(target_raw) else {
+        return;
+    };
+    let target = win::hwnd(window.get());
+    // SAFETY: predicates accept any handle and return false for invalid ones.
+    let usable = unsafe { IsWindow(Some(target)) }.as_bool()
+        && unsafe { IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool() }
+        && !is_cloaked(target);
+    if !usable {
+        return;
+    }
+    if !win::focus(target) {
+        force_foreground(target);
+    }
+}
+
+/// Reads back the `OverlayApp` pointer stored on an editor/menu window during
+/// `WM_NCCREATE`.
+fn editor_app_pointer(hwnd: HWND) -> *mut OverlayApp {
+    // SAFETY: reads the user-data slot Windows stored for our own window.
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayApp }
+}
+
+/// Window procedure of the custom context menu popup (main card and submenu).
+///
+/// # Safety
+/// Called by Windows with a valid window handle.
+unsafe extern "system" fn overlay_menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        return LRESULT(0);
+    }
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTCLIENT as isize);
+    }
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_NCCREATE {
+        let create = lparam.0 as *const CREATESTRUCTW;
+        if !create.is_null() {
+            // SAFETY: lpCreateParams is the OverlayApp pointer passed by show_context_menu.
+            let app_ptr = unsafe { (*create).lpCreateParams };
+            // SAFETY: stores the pointer for the lifetime of this menu window.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+            }
+        }
+        // SAFETY: default handling for WM_NCCREATE.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    let app_ptr = editor_app_pointer(hwnd);
+    if app_ptr.is_null() {
+        // SAFETY: default handling before the pointer is installed or after clearing.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
+    let app = unsafe { &mut *app_ptr };
+    match msg {
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            // SAFETY: BeginPaint/EndPaint bracket our Direct2D drawing.
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut paint);
+            }
+            app.render_menu(hwnd);
+            // SAFETY: pairs with BeginPaint above.
+            unsafe {
+                let _ = EndPaint(hwnd, &paint);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.menu_mouse_move(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.menu_left_up(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            app.menu_key(hwnd, wparam.0 as u32);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
+            app.menu_activate(hwnd, active);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            app.menu_kill_focus(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            app.menu_close_request(hwnd);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            app.menu_dpi_changed();
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => {
+            if app.menu_is_submenu(hwnd) {
+                LRESULT(MA_NOACTIVATE as isize)
+            } else {
+                // SAFETY: default handling activates the main menu on click.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        // SAFETY: default handling for all other messages.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Window procedure of the temporary inline alias editor.
+///
+/// # Safety
+/// Called by Windows with a valid window handle.
+unsafe extern "system" fn alias_editor_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        return LRESULT(0);
+    }
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTCLIENT as isize);
+    }
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_NCCREATE {
+        let create = lparam.0 as *const CREATESTRUCTW;
+        if !create.is_null() {
+            // SAFETY: lpCreateParams is the OverlayApp pointer passed by start_alias_edit.
+            let app_ptr = unsafe { (*create).lpCreateParams };
+            // SAFETY: stores the pointer for the lifetime of this editor window.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+            }
+        }
+        // SAFETY: default handling for WM_NCCREATE.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    let app_ptr = editor_app_pointer(hwnd);
+    match msg {
+        WM_PAINT => {
+            if !app_ptr.is_null() {
+                let mut paint = PAINTSTRUCT::default();
+                // SAFETY: BeginPaint/EndPaint bracket our Direct2D drawing.
+                unsafe {
+                    let _ = BeginPaint(hwnd, &mut paint);
+                }
+                // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
+                unsafe {
+                    (&mut *app_ptr).render_editor(hwnd);
+                }
+                // SAFETY: pairs with BeginPaint above.
+                unsafe {
+                    let _ = EndPaint(hwnd, &paint);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if !app_ptr.is_null() {
+                // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
+                unsafe {
+                    (&mut *app_ptr).editor_input_char(hwnd, wparam.0 as u32);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if !app_ptr.is_null() {
+                // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
+                unsafe {
+                    (&mut *app_ptr).editor_key(hwnd, wparam.0 as u32);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if !app_ptr.is_null() && wparam.0 == EDITOR_CARET_TIMER_ID {
+                // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
+                let app = unsafe { &mut *app_ptr };
+                if let Some(editor) = app.editor.as_mut().filter(|editor| editor.hwnd == hwnd) {
+                    editor.caret_visible = !editor.caret_visible;
+                    editor.invalidate();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            if !app_ptr.is_null() {
+                // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
+                let app = unsafe { &mut *app_ptr };
+                if let Some(editor) = app.editor.as_mut().filter(|editor| editor.hwnd == hwnd) {
+                    editor.focus_acquired = true;
+                    editor.focus_lost = false;
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS | WM_ACTIVATE => {
+            let inactive = msg != WM_ACTIVATE || (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE;
+            if inactive && !app_ptr.is_null() {
+                // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
+                let app = unsafe { &mut *app_ptr };
+                if let Some(editor) = app.editor.as_mut().filter(|editor| editor.hwnd == hwnd) {
+                    if editor.focus_acquired {
+                        editor.focus_lost = true;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if !app_ptr.is_null() {
+                // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
+                let app = unsafe { &mut *app_ptr };
+                if let Some(editor) = app.editor.as_mut().filter(|editor| editor.hwnd == hwnd) {
+                    editor.focus_lost = true;
+                }
+            }
+            LRESULT(0)
+        }
+        // SAFETY: default handling for all other messages.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 /// # Safety
 /// Called by Windows with a valid window handle.
 unsafe extern "system" fn overlay_wnd_proc(
@@ -2904,6 +4307,29 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             app.handle_mouse_wheel(hwnd, delta);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.handle_right_click(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            let point = if lparam.0 == -1 {
+                let mut cursor = POINT::default();
+                // SAFETY: valid out pointer.
+                if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+                    return LRESULT(0);
+                }
+                cursor
+            } else {
+                POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                }
+            };
+            app.handle_context_menu(hwnd, point);
             LRESULT(0)
         }
         // SAFETY: default handling for all other messages.
@@ -3420,5 +4846,137 @@ mod tests {
         assert!(approach_f32(&mut near, 100.0, 0.2));
         assert_eq!(near, 100.0);
         assert!(!approach_f32(&mut near, 100.0, 0.2));
+    }
+
+    #[test]
+    fn context_menu_target_maps_tab_and_general_hits() {
+        assert_eq!(
+            ContextMenuTarget::from_hit(Hit::Tab {
+                index: 3,
+                close: false
+            }),
+            ContextMenuTarget::Tab { index: 3 }
+        );
+        assert_eq!(
+            ContextMenuTarget::from_hit(Hit::Tab {
+                index: 7,
+                close: true
+            }),
+            ContextMenuTarget::Tab { index: 7 }
+        );
+        for hit in [Hit::Plus, Hit::Scroll(-1), Hit::Scroll(1), Hit::Empty] {
+            assert_eq!(ContextMenuTarget::from_hit(hit), ContextMenuTarget::General);
+        }
+    }
+
+    #[test]
+    fn overlay_lookup_by_hwnd_does_not_confuse_target_map_key() {
+        let target_raw = 0x100isize;
+        let overlay_raw = 0x200isize;
+        let overlay = OverlayWindow::new(win::hwnd(overlay_raw), win::hwnd(target_raw));
+        let mut windows = HashMap::new();
+        windows.insert(target_raw, overlay);
+        assert_eq!(
+            overlay_by_hwnd_in(&windows, overlay_raw).map(|item| win::raw(item.hwnd)),
+            Some(overlay_raw)
+        );
+        assert!(overlay_by_hwnd_in_mut(&mut windows, overlay_raw).is_some());
+        // Looking up by the target map key must not find the overlay.
+        assert!(overlay_by_hwnd_in(&windows, target_raw).is_none());
+        assert!(overlay_by_hwnd_in_mut(&mut windows, target_raw).is_none());
+    }
+
+    #[test]
+    fn alias_edit_commit_trims_and_clears_whitespace() {
+        assert_eq!(
+            AliasEditBuffer::new("  Work  ")
+                .commit()
+                .expect("valid alias"),
+            Some("Work".to_owned())
+        );
+        assert_eq!(
+            AliasEditBuffer::new("").commit().expect("empty alias"),
+            None
+        );
+        assert_eq!(
+            AliasEditBuffer::new("   ").commit().expect("blank alias"),
+            None
+        );
+    }
+
+    #[test]
+    fn alias_edit_rejects_control_chars_and_overlong_text() {
+        let mut buffer = AliasEditBuffer::new("");
+        assert!(!buffer.push_char('\n'));
+        assert!(!buffer.push_char('\u{7f}'));
+        assert!(buffer.text().is_empty());
+        assert!(buffer.push_char('П'));
+        assert!(buffer.push_char('р'));
+        assert_eq!(
+            buffer.commit().expect("cyrillic alias"),
+            Some("Пр".to_owned())
+        );
+
+        let overlong = "x".repeat(MAX_LABEL_CHARS + 1);
+        assert!(AliasEditBuffer::new(overlong).commit().is_err());
+        assert!(AliasEditBuffer::new("bad\nlabel").commit().is_err());
+
+        let mut capped = AliasEditBuffer::new("");
+        for _ in 0..MAX_LABEL_CHARS {
+            assert!(capped.push_char('a'));
+        }
+        assert!(!capped.push_char('b'));
+        assert_eq!(
+            capped
+                .commit()
+                .expect("max length")
+                .map(|value| value.chars().count()),
+            Some(MAX_LABEL_CHARS)
+        );
+    }
+
+    #[test]
+    fn alias_edit_backspace_removes_last_unicode_char() {
+        let mut buffer = AliasEditBuffer::new("Пр");
+        assert!(buffer.backspace());
+        assert_eq!(buffer.text(), "П");
+        assert!(buffer.backspace());
+        assert!(!buffer.backspace());
+        assert!(buffer.text().is_empty());
+    }
+
+    #[test]
+    fn editor_rect_tracks_tab_bounds_and_dpi_scale() {
+        let placed = rect(100, 50, 760, 38);
+        let tab = FloatRect {
+            x: 4.0,
+            y: 2.0,
+            w: 110.0,
+            h: 34.0,
+        };
+        let normal = editor_rect(placed, tab, 1.0);
+        assert_eq!(normal, rect(104, 50, 148, 38));
+
+        let scaled = editor_rect(placed, tab, 1.5);
+        assert_eq!(scaled.w, 222);
+        assert_eq!(scaled.h, 38);
+
+        let wide = FloatRect {
+            x: 10.0,
+            y: 2.0,
+            w: 200.0,
+            h: 34.0,
+        };
+        assert_eq!(editor_rect(placed, wide, 1.0).w, 200);
+
+        let edge = FloatRect {
+            x: 700.0,
+            y: 2.0,
+            w: 56.0,
+            h: 34.0,
+        };
+        let clamped = editor_rect(placed, edge, 1.0);
+        assert_eq!(clamped.x + clamped.w, placed.x + placed.w);
+        assert_eq!(clamped.x, placed.x + placed.w - clamped.w);
     }
 }

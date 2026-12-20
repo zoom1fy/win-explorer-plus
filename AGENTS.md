@@ -56,9 +56,10 @@ command palette, global `Ctrl+Shift+E` hotkey, shared tab cache, `>` command
 mode) and phase 5 (live tab aliases and colors in the palette, `aliases.json`
 schema 2, LCS reconciliation, native hover tooltip, interactive tab-strip
 overlay prototype with adaptive tabs, overflow scroll and animations) are
-complete. Overlay 5.4 polish (right-click menu, accessibility, high-DPI/multi-
-monitor verification) is deferred to phase 6; next: phase 6 — polish and
-remaining roadmap items (see `docs/roadmap.md`).
+complete. The overlay's Win11-style custom context menu and inline alias editing
+are implemented; remaining overlay polish (accessibility, high-DPI/multi-monitor
+verification) is deferred to phase 6. Next: phase 6 — polish and remaining
+roadmap items (see `docs/roadmap.md`).
 
 The desktop app is a Windows-subsystem binary (`crates/desktop`); its pure logic
 (autosave tracker, startup prompt condition, autostart command line, settings

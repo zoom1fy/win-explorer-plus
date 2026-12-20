@@ -700,16 +700,44 @@ crates/desktop/src/
   активную в кэше (`set_active_tab`) и подсвечивает её сразу, UIA `activate` идёт в
   фоне с откатом через `refresh_index` при ошибке; крестик/средняя кнопка → `close`,
   «+» → `open_tab` (с приглушением на время ожидания), пустая полоса →
-  `PostMessageW(окну, WM_NCLBUTTONDOWN, HTCAPTION)`, двойной клик (`CS_DBLCLKS`) →
-  `SC_MAXIMIZE`/`SC_RESTORE`. При наведении на вкладку с алиасом или обрезанным
+  `PostMessageW(окну, WM_NCLBUTTONDOWN, HTCAPTION)`, двойной клик по пустой
+  полосе (`CS_DBLCLKS`) → `SC_MAXIMIZE`/`SC_RESTORE`. Правый клик (`WM_RBUTTONUP`/
+  `WM_CONTEXTMENU`) открывает собственное Win11-меню на Direct2D/DirectWrite
+  (`overlay_menu.rs` — чистые пункты/раскладка/позиционирование, `overlay_menu_view.rs`
+  — popup-окно): `WS_POPUP` c `WS_EX_TOOLWINDOW|WS_EX_TOPMOST`, DWM
+  `DWMWCP_ROUND`/`DWMSBT_TRANSIENTWINDOW`/`DwmExtendFrameIntoClientArea`, тёмная/
+  светлая тема и акцент `DwmGetColorizationColor` как у палитры, Segoe UI Variable
+  с fallback, программный D2D render target, скруглённая карточка с тонкой
+  рамкой, hover-подсветка, сепараторы, галочка у текущего цвета и шеврон `›` у
+  Color. Меню по вкладке: «Rename alias... / Color ▸ (None + 8
+  цветов, подменю справа с переворотом/зажимом в work area монитора) /
+  Copy path», по пустой полосе/«+»/шевронам — «New tab». Меню позиционируется по
+  курсору и зажимается в work area монитора (масштаб по DPI монитора курсора);
+  подменю — no-activate popup, закрывается при наведении на другой пункт.
+  Обрабатываются hover/клики мыши, Esc/стрелки/Enter, потеря активации/фокуса
+  (клик вне меню), закрытие при сворачивании/смещении/исчезновении окна Explorer
+  или оверлея; после закрытия фокус возвращается Explorer. Действия переиспользуют
+  `open_tab`, цвет меняется через `set_tab_color` с
+  `persist_aliases`, путь копируется через `clipboard::copy_text`. Двойной клик
+  по вкладке (или «Rename alias...») открывает inline-редактор алиаса: отдельный
+  временный topmost tool-popup `WxpTabAliasEditor` (`WS_EX_TOOLWINDOW|
+  WS_EX_TOPMOST`, D2D/DWrite, поле над вкладкой по `editor_rect` с учётом DPI),
+  который на время редактирования забирает фокус (через `force_foreground`),
+  принимает Unicode/Backspace/Enter/Esc, валидирует `validate_alias` и при
+  сохранении вызывает `set_tab_alias`+`persist_aliases`; пустой ввод очищает
+  алиас, невалидный не сохраняется (редактор остаётся открыт), потеря фокуса/
+  закрытие окна отменяют правку. По завершении редактор уничтожается, фокус
+  возвращается окну Explorer. Окна редактора/меню ищутся в `OverlayApp::windows`
+  (ключ — raw целевого окна Explorer) по hwnd оверлея через
+  `overlay_by_hwnd`/`overlay_by_hwnd_mut`, а не по ключу map. При наведении на вкладку с алиасом или обрезанным
   заголовком оверлей публикует в общий `OverlayHoverRegistry` (`Arc<Mutex<HashMap>>`,
   ключ — hwnd оверлея) её полный заголовок и экранные границы (по высоте вкладки);
   hover-тултип читает этот снимок. После прокрутки колёсами/шевронами hover
   пересчитывается по целевой раскладке, чтобы подсветка не оставалась на уехавшей
   вкладке. При сворачивании/скрытии окна оверлей скрывается и очищает запись,
   при восстановлении сразу показывается из кэша без fade-задержки и запрашивает
-  свежую геометрию. Не реализовано в прототипе: правый клик/контекстное меню и
-  accessibility-слой (фаза 6); многомониторный/высокий DPI live не проверялся.
+  свежую геометрию. Не реализовано в прототипе: accessibility-слой (фаза 6);
+  многомониторный/высокий DPI live не проверялся.
 * Hover-тултип (`alias_tooltip.rs`): отдельный поток `wxp-alias-tip` с насосом
   сообщений раз в 120 мс проверяет `GetCursorPos`/`WindowFromPoint` (дешёвые Win32
   вызовы). Если корень под курсором — `WxpTabOverlay`, поток берёт запись из

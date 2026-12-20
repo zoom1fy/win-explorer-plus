@@ -1505,7 +1505,7 @@ fn apply_dwm_attributes(hwnd: HWND, dark: bool) {
 /// Brings the palette to the foreground even when another application owns
 /// the foreground window: temporarily attaches our input queue to the current
 /// foreground thread, then brings our window to the top and activates it.
-fn force_foreground(hwnd: HWND) {
+pub(crate) fn force_foreground(hwnd: HWND) {
     // SAFETY: all handles are valid; AttachThreadInput pairs are balanced.
     unsafe {
         let foreground = GetForegroundWindow();
@@ -1527,7 +1527,7 @@ fn force_foreground(hwnd: HWND) {
             let _ = SetFocus(Some(hwnd));
         }
         if GetForegroundWindow() != hwnd {
-            tracing::warn!("palette: could not bring the window to the foreground");
+            tracing::warn!("desktop: could not bring the window to the foreground");
         }
     }
 }
@@ -1579,7 +1579,7 @@ pub(crate) fn system_uses_dark_theme() -> bool {
         .unwrap_or(false)
 }
 
-fn accent_color() -> (f32, f32, f32) {
+pub(crate) fn accent_color() -> (f32, f32, f32) {
     let mut colorization = 0u32;
     let mut opaque_blend = BOOL::default();
     // SAFETY: both out pointers are valid.
