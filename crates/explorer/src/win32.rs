@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
     MonitorFromWindow,
@@ -11,11 +11,16 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{
+    SHGSI_FLAGS, SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO,
+    SIID_FOLDER,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
+    DestroyIcon, EnumWindows, GetClassNameW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, IsIconic, IsWindow, IsWindowVisible,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_SETICON,
 };
 use windows::core::{BOOL, PWSTR};
 use wxp_core::{Environment, ExplorerError, MonitorId, MonitorInfo, PixelRect, Placement};
@@ -159,6 +164,82 @@ pub(crate) fn set_bounds(
         }
     }
     Ok(())
+}
+
+/// Owned stock folder icons temporarily assigned to fresh Explorer windows
+/// while their process is still initializing its own icons.
+pub(crate) struct WindowIcons {
+    small: HICON,
+    large: HICON,
+}
+
+impl WindowIcons {
+    /// Loads small and large stock folder icons, or returns `None` if either
+    /// is unavailable.
+    pub(crate) fn load_folder() -> Option<Self> {
+        let small = stock_folder_icon(SHGSI_SMALLICON);
+        let large = stock_folder_icon(SHGSI_LARGEICON);
+        match (small, large) {
+            (Some(small), Some(large)) => Some(Self { small, large }),
+            (Some(small), None) => {
+                // SAFETY: `small` was returned by SHGetStockIconInfo and is not
+                // used anywhere else.
+                let _ = unsafe { DestroyIcon(small) };
+                None
+            }
+            (None, Some(large)) => {
+                // SAFETY: `large` was returned by SHGetStockIconInfo and is not
+                // used anywhere else.
+                let _ = unsafe { DestroyIcon(large) };
+                None
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// Places the folder icons on `handle` immediately so taskbar/Alt+Tab do
+    /// not display a blank icon while Explorer loads its own one.
+    pub(crate) fn apply_to(&self, handle: isize) {
+        let window = hwnd(handle);
+        // SAFETY: `window` is a live Explorer window checked by the caller and
+        // both icon handles stay alive for the lifetime of this value.
+        unsafe {
+            SendMessageW(
+                window,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(self.small.0 as isize)),
+            );
+            SendMessageW(
+                window,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(self.large.0 as isize)),
+            );
+        }
+    }
+}
+
+impl Drop for WindowIcons {
+    fn drop(&mut self) {
+        // SAFETY: both icons were returned by SHGetStockIconInfo and are owned
+        // by this value; they are destroyed exactly once.
+        unsafe {
+            let _ = DestroyIcon(self.small);
+            let _ = DestroyIcon(self.large);
+        }
+    }
+}
+
+fn stock_folder_icon(flags: SHGSI_FLAGS) -> Option<HICON> {
+    let mut info = SHSTOCKICONINFO {
+        cbSize: size_of::<SHSTOCKICONINFO>() as u32,
+        ..SHSTOCKICONINFO::default()
+    };
+    // SAFETY: `info` is initialized with its size and receives an owned icon
+    // handle from the shell stock icon store.
+    unsafe { SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | flags, &mut info) }.ok()?;
+    (!info.hIcon.0.is_null()).then_some(info.hIcon)
 }
 
 pub(crate) fn focus(handle: isize) -> Result<(), ExplorerError> {

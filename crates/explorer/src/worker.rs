@@ -38,6 +38,9 @@ pub(crate) struct Worker {
     /// Recently read active tab per window handle, shared by
     /// `tab_index_entries()` and `active_tab()` within one monitor cycle.
     active_tabs: HashMap<isize, (Instant, Option<usize>)>,
+    /// Stock folder icons temporarily shown on freshly opened windows until
+    /// their new Explorer process publishes its own icons.
+    window_icons: Option<win32::WindowIcons>,
     _com: ComGuard,
 }
 
@@ -58,6 +61,7 @@ impl Worker {
             uia,
             shell_entries: None,
             active_tabs: HashMap::new(),
+            window_icons: None,
             _com: com,
         })
     }
@@ -287,6 +291,18 @@ impl Worker {
         self.cached_active_tab(window)
     }
 
+    fn apply_temporary_folder_icon(&mut self, handle: isize) {
+        if self.window_icons.is_none() {
+            self.window_icons = win32::WindowIcons::load_folder();
+            if self.window_icons.is_none() {
+                tracing::debug!("stock folder icon unavailable; temporary window icon is skipped");
+            }
+        }
+        if let Some(icons) = &self.window_icons {
+            icons.apply_to(handle);
+        }
+    }
+
     pub(crate) fn open_window(&mut self) -> Result<WindowHandle, ExplorerError> {
         let started = Instant::now();
         self.invalidate_active_tabs();
@@ -299,12 +315,16 @@ impl Worker {
             })?;
 
         let deadline = Instant::now() + WINDOW_TIMEOUT;
+        let mut icon_applied = HashSet::new();
         loop {
             let candidates: Vec<isize> = win32::enum_explorer_windows()
                 .into_iter()
                 .filter(|handle| !before.contains(handle))
                 .collect();
             for handle in candidates {
+                if icon_applied.insert(handle) {
+                    self.apply_temporary_folder_icon(handle);
+                }
                 if self.tab_count(handle)? > 0 {
                     let window = WindowHandle::new(handle).ok_or_else(|| {
                         ExplorerError::Other("Explorer returned a null window handle".to_owned())
