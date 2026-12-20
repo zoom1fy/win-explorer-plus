@@ -2542,13 +2542,13 @@ fn run(
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
-        hIcon: Default::default(),
+        hIcon: crate::app_icon::large(),
         // SAFETY: IDC_ARROW is a shared system cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
         hbrBackground: Default::default(),
         lpszMenuName: PCWSTR::null(),
         lpszClassName: PCWSTR(class_name.as_ptr()),
-        hIconSm: Default::default(),
+        hIconSm: crate::app_icon::small(),
     };
     // SAFETY: `wc` is fully initialized with cbSize and a valid class name.
     let atom = unsafe { RegisterClassExW(&wc) };

@@ -1,18 +1,20 @@
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HICON, IDI_APPLICATION, LoadIconW};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 
+use crate::app_icon;
 use crate::messages::WM_APP_TRAY;
 
 const TRAY_ICON_ID: u32 = 1;
 
 /// Tray icon with tooltip and balloon notifications.
 ///
-/// Uses the stock application icon for now; the tray icon is removed on drop.
+/// Uses the application logo embedded in the executable; the tray icon is
+/// removed on drop.
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
@@ -22,8 +24,7 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(hwnd: HWND) -> anyhow::Result<Self> {
-        // SAFETY: IDI_APPLICATION is a shared system icon; a null instance is allowed for it.
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.context("load the tray icon")?;
+        let icon = app_icon::small();
         let mut tray = Self {
             hwnd,
             icon,
@@ -97,7 +98,7 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         self.remove();
-        // IDI_APPLICATION is a shared icon and must not be destroyed.
+        // The icon is loaded with LR_SHARED (or is the stock fallback) and must not be destroyed.
     }
 }
 

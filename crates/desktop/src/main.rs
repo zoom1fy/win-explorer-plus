@@ -24,6 +24,7 @@ use wxp_store::Paths;
 
 mod alias_tooltip;
 mod app;
+mod app_icon;
 mod autostart;
 mod folder_icon;
 mod message_dialog;
@@ -108,12 +109,12 @@ fn run() -> anyhow::Result<()> {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
-        hIcon: Default::default(),
+        hIcon: app_icon::large(),
         hCursor: Default::default(),
         hbrBackground: Default::default(),
         lpszMenuName: PCWSTR::null(),
         lpszClassName: PCWSTR(class_name.as_ptr()),
-        hIconSm: Default::default(),
+        hIconSm: app_icon::small(),
     };
     // SAFETY: `wc` is fully initialized with cbSize and a valid class name.
     let atom = unsafe { RegisterClassExW(&wc) };

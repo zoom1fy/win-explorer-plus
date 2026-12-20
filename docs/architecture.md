@@ -547,6 +547,7 @@ crates/desktop/src/
 │                     // команды `>`
 ├─ tab_overlay.rs     // отдельный поток + owned no-activate Direct2D-оверлей полосы вкладок
 ├─ folder_icon.rs     // нативная иконка папки Windows (`SIID_FOLDER`) → premultiplied BGRA
+├─ app_icon.rs        // логотип из встроенного ресурса: HICON для трея/окон, BGRA для Direct2D
 ├─ tab_colors.rs      // RGB-палитра 8 цветов вкладок и дефолтный цвет папки
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
 ├─ settings_window.rs // кастомное Direct2D/DirectWrite-окно настроек: карточки-переключатели,
@@ -706,8 +707,11 @@ crates/desktop/src/
 * Свёрнутое окно Explorer перед UIA-действиями (`activate`/`close`) временно
   восстанавливается `SW_SHOWNOACTIVATE` в `wxp-explorer::win32`, чтобы палитра
   могла переключиться на вкладку или закрыть её, не теряя фокус.
-* Трей-иконка — стандартная `IDI_APPLICATION`; собственный значок — на следующие
-  фазы. Ограничения оверлей-прототипа перечислены выше и в `roadmap.md` (5.4).
+* Иконка приложения — логотип из `assets/icon.ico`, встроенный в `wxp-desktop` и
+  `wxp` через `build.rs`/`tauri-winres`: используется треем, иконками классов окон
+  (включая трей, настройки, палитру, диалоги и оверлей), заголовком окна настроек
+  (Direct2D-битмап из того же ресурса) и README (`assets/logo.png`). Ограничения
+  оверлей-прототипа перечислены выше и в `roadmap.md` (5.4).
 
 ---
 

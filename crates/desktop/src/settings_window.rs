@@ -17,10 +17,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -54,6 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR};
 
 use crate::app::App;
+use crate::app_icon;
 use crate::autostart;
 use crate::palette::system_uses_dark_theme;
 use crate::win;
@@ -227,6 +230,7 @@ pub struct SettingsWindow {
     factory: ID2D1Factory,
     write_factory: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
+    logo: Option<(u32, ID2D1Bitmap)>,
     target_size: (u32, u32),
     formats: Option<Formats>,
     brushes: Option<Brushes>,
@@ -258,13 +262,13 @@ impl SettingsWindow {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: Default::default(),
+            hIcon: app_icon::large(),
             // SAFETY: IDC_ARROW is a shared system cursor.
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
             hbrBackground: Default::default(),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
-            hIconSm: Default::default(),
+            hIconSm: app_icon::small(),
         };
         // SAFETY: `wc` is fully initialized with cbSize and a valid class name pointer.
         let atom = unsafe { RegisterClassExW(&wc) };
@@ -323,6 +327,7 @@ impl SettingsWindow {
             factory,
             write_factory,
             target: None,
+            logo: None,
             target_size: (0, 0),
             formats,
             brushes: None,
@@ -391,6 +396,7 @@ impl SettingsWindow {
         self.target = Some(target);
         self.target_size = (size.width, size.height);
         self.brushes = None;
+        self.logo = None;
         Ok(())
     }
 
@@ -399,6 +405,7 @@ impl SettingsWindow {
         if let Err(error) = self.render_inner() {
             tracing::debug!(%error, "settings: render failed; recreating target");
             self.target = None;
+            self.logo = None;
             self.brushes = None;
             self.target_size = (0, 0);
             self.invalidate();
@@ -424,6 +431,7 @@ impl SettingsWindow {
                 self.target_size = (width, height);
             } else {
                 self.target = None;
+                self.logo = None;
                 self.brushes = None;
                 return Ok(());
             }
@@ -446,6 +454,14 @@ impl SettingsWindow {
         let Some(formats) = self.formats.as_ref() else {
             return Ok(());
         };
+        let logo_px = (40.0 * self.scale).ceil() as u32;
+        if !matches!(&self.logo, Some((px, _)) if *px == logo_px) {
+            self.logo = app_icon::AppIconPixels::load(logo_px).and_then(|pixels| {
+                create_logo_bitmap(&target, &pixels)
+                    .ok()
+                    .map(|bitmap| (logo_px, bitmap))
+            });
+        }
         let Some(brushes) = self.brushes.as_ref() else {
             return Ok(());
         };
@@ -496,29 +512,49 @@ impl SettingsWindow {
             1.0,
         );
 
-        // Header badge.
-        let badge = RectF {
-            x: 24.0 * scale,
-            y: 22.0 * scale,
-            w: 36.0 * scale,
-            h: 36.0 * scale,
-        };
-        fill_round(
-            target,
-            &brushes.shape,
-            badge,
-            9.0 * scale,
-            theme.accent,
-            1.0,
-        );
-        set_brush_color(&brushes.text, theme.on_accent);
-        draw_text(
-            target,
-            "W+",
-            &formats.badge,
-            &rect_from(badge),
-            &brushes.text,
-        );
+        // Header logo (falls back to the text badge if the icon is unavailable).
+        if let Some((_, logo)) = &self.logo {
+            let logo_rect = rect_from(RectF {
+                x: 22.0 * scale,
+                y: 20.0 * scale,
+                w: 40.0 * scale,
+                h: 40.0 * scale,
+            });
+            // SAFETY: the bitmap was created on this live render target and the
+            // destination rect is valid for the current frame.
+            unsafe {
+                target.DrawBitmap(
+                    logo,
+                    Some(&logo_rect),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        } else {
+            let badge = RectF {
+                x: 24.0 * scale,
+                y: 22.0 * scale,
+                w: 36.0 * scale,
+                h: 36.0 * scale,
+            };
+            fill_round(
+                target,
+                &brushes.shape,
+                badge,
+                9.0 * scale,
+                theme.accent,
+                1.0,
+            );
+            set_brush_color(&brushes.text, theme.on_accent);
+            draw_text(
+                target,
+                "W+",
+                &formats.badge,
+                &rect_from(badge),
+                &brushes.text,
+            );
+        }
 
         // Title and subtitle.
         set_brush_color(&brushes.text, theme.text);
@@ -989,6 +1025,34 @@ impl SettingsWindow {
             return HTCAPTION as isize;
         }
         HTCLIENT as isize
+    }
+}
+
+fn create_logo_bitmap(
+    target: &ID2D1HwndRenderTarget,
+    icon: &app_icon::AppIconPixels,
+) -> windows::core::Result<ID2D1Bitmap> {
+    let properties = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    let size = D2D_SIZE_U {
+        width: icon.width(),
+        height: icon.height(),
+    };
+    // SAFETY: the pixel buffer is alive for the call and its pitch/size match
+    // the icon dimensions; the render target is live.
+    unsafe {
+        target.CreateBitmap(
+            size,
+            Some(icon.premultiplied_bgra().as_ptr().cast::<c_void>()),
+            icon.width() * 4,
+            &properties,
+        )
     }
 }
 
