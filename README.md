@@ -1,208 +1,163 @@
+<p align="center">
+  <img src="assets/wallpaper.jpeg" alt="WinExplorer+" width="760">
+</p>
+
 # WinExplorer+
 
-Сессии, пресеты и вкладки для проводника Windows 11.
+<p align="center">
+  <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT">
+  <img src="https://img.shields.io/badge/rust-1.97.1-orange.svg" alt="Rust 1.97.1">
+  <img src="https://img.shields.io/badge/platform-Windows%2011-0078D4.svg" alt="Platform: Windows 11">
+  <!-- <img src="https://img.shields.io/badge/version-0.1.0-blue.svg" alt="Version 0.1.0"> -->
+</p>
 
-Приложение работает **поверх** стандартного `explorer.exe`: не патчит систему,
-не инжектит DLL и не требует прав администратора. Оно читает окна и вкладки
-через публичные COM/UI Automation API, сохраняет их в пресеты и восстанавливает.
+Sessions, presets, aliases and tab tools for Windows 11 File Explorer.
 
-## Статус
+WinExplorer+ is a lightweight companion app that runs alongside the standard
+`explorer.exe`. It does not inject DLLs, patch system files or require
+administrator rights. It reads Explorer windows and tabs through public COM and
+UI Automation APIs, then restores them on demand.
 
-| Фаза | Что | Статус |
-|---|---|---|
-| 0 | Каркас workspace, линты, CI, `wxp doctor` | ✅ готово |
-| 1 | Сессии: снимок и восстановление всех окон/вкладок | ✅ готово |
-| 2 | Пресеты: именованные наборы, CRUD, алиасы, история сессий | ✅ готово |
-| 3 | Трей-приложение, автозапуск, автоснимок, восстановление после ребута | ✅ готово |
-| 4 | Палитра вкладок и команд по хоткею, нативный UI | ✅ готово |
-| 5 | Live-алиасы и цвета вкладок, hover-тултип, интерактивный оверлей-полоса | ✅ алиасы, тултип, оверлей (прототип) |
+## Features
 
-## Требования
+- **Tray app** — stays in the notification area, can start with Windows, and
+  opens its settings window on left click.
+- **Autosave** — tracks open Explorer windows and tabs in the background and
+  keeps the last five session snapshots.
+- **Restore after reboot** — asks whether to restore the previous session when
+  Windows starts, and never restores without confirmation.
+- **Presets** — save the current Explorer window with all its tabs as a named
+  preset; restore, rename and delete presets from the tray menu or the palette.
+- **Command palette** — press `Ctrl+Shift+E` to search all open tabs by title or
+  path and jump to them. Type `>` to switch to commands (restore/save session,
+  save preset, open settings) and to manage presets.
+- **Tab aliases and colors** — press `F2` on a tab to give it a display alias and
+  `F3` to cycle its color. Aliases are searchable and persist across restarts.
+- **Tab strip overlay** — draws aliases, colors and native folder icons over the
+  native Explorer tab strip without modifying Explorer. Tabs adapt to the window
+  width and switch to a compact scrollable layout when there are many of them.
+- **Hover tooltip** — shows the full alias or truncated tab title after hovering
+  over a tab.
+- **Custom UI** — palette, settings window and confirmation dialogs are native
+  Direct2D/DirectWrite windows with dark/light theme and DPI scaling.
 
-* Windows 11 (проверено на 25H2, build 26200);
-* Rust 1.97.1 (закреплён в `rust-toolchain.toml`);
-* MSVC toolchain (Visual Studio Build Tools).
+## Requirements
 
-## Сборка и запуск
+- Windows 11 (tested on 25H2, build 26200);
+- Rust 1.97.1 (pinned in `rust-toolchain.toml`);
+- MSVC toolchain (Visual Studio Build Tools).
+
+## Build and run
 
 ```powershell
 cargo build --release
-cargo run -p wxp-cli -- doctor
-cargo run -p wxp-cli -- doctor --json
+.\target\release\wxp-desktop.exe
 ```
 
-Бинарь: `target\release\wxp.exe`.
+Or run directly from Cargo:
 
-## CLI
-
-```
-wxp doctor [--json]                          # диагностика окружения и интеграции
-wxp session capture [--out <file>]           # снять все окна и вкладки в session.json
-wxp session show [<file>] [--json]           # показать сохранённую сессию
-wxp session history [--json]                 # последние 5 снимков (newest first)
-wxp session restore [<file>] [--dry-run] [--no-bounds] [--yes]
-
-wxp preset save <name>                       # сохранить текущее окно Explorer с его вкладками как пресет
-wxp preset list [--json]
-wxp preset show <name|id> [--json]
-wxp preset restore <name|id> [--dry-run] [--no-bounds] [--yes]
-wxp preset rename <name|id> <new-name>
-wxp preset rm <name|id> [--yes]
-wxp preset alias <name|id> <tab-index> <alias|->   # алиас вкладки; `-` или `--clear` очищает
+```powershell
+cargo run --release -p wxp-desktop
 ```
 
-`session restore` и `preset rm` без `--yes` спрашивают подтверждение,
-`--dry-run` печатает план и ничего не открывает. Код возврата `3` означает
-частичное восстановление (подробности — в отчёте), `2` — неоднозначную ссылку
-на пресет (`1111` совпал с несколькими id).
+To run against isolated data, set `WXP_DATA_DIR` to a temporary directory:
 
-Пресет — это **одно окно Explorer со всеми его вкладками**: `preset save` берёт
-текущее (верхнее не свёрнутое) окно, а `preset restore` открывает новое окно с этими
-вкладками. Полная сессия (`session save/restore` и автоснимок) по-прежнему хранит все
-окна. Старые многооконные пресеты читаются и восстанавливаются как раньше.
+```powershell
+$env:WXP_DATA_DIR = "$env:TEMP\wxp-check"
+.\target\release\wxp-desktop.exe
+```
 
-Пресеты: `<name|id>` — имя (без учёта регистра), полный UUID или его hex-префикс
-(от 4 символов, дефисы игнорируются). `<tab-index>` в `preset alias` — сквозной
-0-based индекс по всем вкладкам пресета (окна по порядку, вкладки внутри окна по
-порядку); индексы видны в `preset show`. Пресеты лежат в
-`%APPDATA%\WinExplorerPlus\presets\<uuid>.json`, история сессий — в `sessions/`.
+## Hotkeys
 
-Настройка пути данных: переменная `WXP_DATA_DIR` (по умолчанию
-`%APPDATA%\WinExplorerPlus`).
+| Context | Key | Action |
+|---|---|---|
+| Global | `Ctrl+Shift+E` | Open/close the palette |
+| Palette | `Enter` | Switch to tab, run command or restore preset |
+| Palette | `F2` | Rename selected tab alias or preset |
+| Palette | `F3` | Cycle selected tab color |
+| Palette | `Del` | Delete selected preset |
+| Palette | `Ctrl+Del` | Close selected tab |
+| Palette | `Esc` | Close palette or cancel editing |
+| Overlay | Click / middle click | Switch to tab / close tab |
+| Overlay | `+` / wheel / `‹ ›` | Open tab / scroll compact tabs |
+| Overlay | Drag empty area / double click | Move Explorer window / maximize or restore |
 
-## Трей-приложение
+Right-click the tray icon for the main menu; left-click it to open settings.
 
-`wxp-desktop.exe` (`target\release\wxp-desktop.exe`) живёт в области уведомлений:
+## Data
 
-* **правый клик** по иконке — меню: «Restore last session», «Save current session»,
-  «Save current window as preset» (одно окно со всеми вкладками; имя
-  `Preset YYYY-MM-DD HH-MM-SS`), список пресетов (подменю: «Restore», «Rename…»,
-  «Delete…»), «Settings…», «Exit»;
-* **левый клик** — современное окно настроек в стиле палитры (Direct2D/DirectWrite,
-  DWM-фон и скруглённые углы, тёмная/светлая тема): карточки-переключатели
-  «Start with Windows» и «Autosave session», карточка «Data folder» и кнопки
-  Save / Cancel; поддерживаются мышь, `Tab`/`Shift+Tab`, `Space`, `Enter` и `Esc`,
-  окно перетаскивается за заголовок и корректно масштабируется при смене DPI;
-* **подтверждения и алерты** — тоже кастомные модальные окна `WxpMessageDialog` в
-  том же стиле (DWM backdrop, карточки Direct2D/DirectWrite, тёмная/светлая тема):
-  удаление пресета (красная destructive-кнопка), вопрос восстановления сессии после
-  ребута, ошибки сохранения/приложения и фатальная ошибка запуска; сообщение
-  переносится по словам, высота подстраивается, работают `Tab`, `Space`, `Enter`,
-  `Esc`, крестик и перетаскивание за заголовок;
-* **палитра (глобальный хоткей `Ctrl+Shift+E`)**: окно `WinExplorer+ Palette`
-  поверх всех окон с DWM backdrop, скруглёнными углами, тёмной/светлой темой и
-  DPI-масштабированием. В обычном режиме вкладки всех окон Explorer ищутся по
-  заголовку и пути (токены без учёта регистра); префикс `>` включает режим
-  команд: «Restore last session», «Save current session», «Save current window
-  as preset» (одно окно с вкладками), по одной строке на каждый пресет
-  («Preset: имя (5t)»), «Open settings». `Enter` — перейти к вкладке,
-  выполнить команду или восстановить выбранный пресет; `F2` — переименовать
-  выбранную вкладку (алиас) или пресет (inline-редактор в строке поиска, `Esc`
-  возвращает к списку); `Del` на пресете — удалить с подтверждением; `Ctrl+Del` —
-  закрыть выбранную вкладку; `F3` — циклически переключить цвет вкладки (8
-  цветов); `Esc` — закрыть. Подсказка в футере меняется для пресета:
-  `Enter restore   F2 rename   Del delete`. Сохранение пресета намеренно не
-  привязано к `Ctrl+S` в режиме вкладок (чтобы не появлялись случайные
-  автоименованные пресеты) — используйте команду `>` или меню трея. Строки и
-  прокрутка работают мышью (при переполнении справа виден скроллбар, в редакторе
-  алиаса поле поиска подчёркнуто акцентом). Пункт «Open palette  (Ctrl+Shift+E)»
-  также есть в меню трея;
-* **live-алиасы вкладок**: алиас показывается заголовком строки в палитре (рядом
-  остаётся исходное имя и путь), участвует в поиске и сохраняется в
-  `%APPDATA%\WinExplorerPlus\aliases.json`; при перезапуске приложения
-  применяется к тем же вкладкам, при изменении состава вкладок переносится по
-  `(hwnd, index)` с LCS-реконсиляцией по location. При наведении на вкладку с
-  алиасом в проводнике через ~350 мс появляется нативный hover-тултип с алиасом;
-* **оверлей-полоса вкладок**: поверх нативной полосы каждого видимого окна
-  Explorer рисуется отдельное no-activate owned-окно (`WxpTabOverlay`, без
-  инжекта в `explorer.exe`) с алиасами и цветами вкладок; цвет фона берётся из
-  нативной полосы заголовка Explorer (проба под кнопками окна), поэтому нет шва с
-  областью нативных кнопок minimize/maximize/close, которая остаётся открытой. Ширина
-  вкладок адаптивная: при большом количестве они сжимаются с многоточием, а при
-  переполнении включаются компактные вкладки с горизонтальной прокруткой
-  (колесо мыши и шевроны ‹ ›), «+» закрепляется справа; при небольшом числе «+»
-  стоит сразу после последней вкладки. Клик по вкладке переключает её
-  (подсветка мгновенная, UIA-подтверждение в фоне), крестик закрывает, средняя
-  кнопка закрывает вкладку, перетаскивание пустой полосы двигает окно Explorer,
-  двойной клик — maximize/restore. Наведение, смена активной вкладки,
-  перекомпоновка после закрытия/открытия и прокрутка анимированы; полоса следует
-  за окном на высокочастотном таймере. При наведении на вкладку с алиасом или
-  обрезанным заголовком через ~350 мс показывается полный заголовок во всплывающей
-  подсказке. Пока оверлей активен, для окна Explorer включён
-  `DWMWA_TRANSITIONS_FORCEDISABLED`: сворачивание/восстановление мгновенные, поэтому
-  нативная полоса вкладок не мелькает в DWM-анимации (Windows скрывает owned-попап
-  сразу и анимирует только нативный кадр). При сворачивании оверлей скрывается, при
-  восстановлении сразу возвращается из кэша и запрашивает свежую геометрию; `F2`/`F3`
-  в палитре обновляют подпись и цвет на лету;
-* **один экземпляр**: второй запуск не создаёт второй процесс, а открывает
-  настройки уже запущенного приложения;
-* **автозапуск**: `wxp-desktop.exe --background`; галочка в настройках пишет
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` значение `WinExplorerPlus`;
-* **автоснимок**: раз в секунду проверяет окна Explorer и после 500 мс
-  стабильности сохраняет `session.json` (история — последние 5 в `sessions/`);
-  пустой список окон (например, при перезапуске Explorer) снимок не затирает;
-* **после ребута**: если `session.json` снят до текущей загрузки системы, при
-  старте спрашивает «Restore the previous session?» (Yes/No) и без согласия
-  ничего не открывает;
-* **прогресс**: во время восстановления подсказка значка показывает
-  `Restoring: window 1/2 — tab 3/5`, по завершении приходит уведомление;
-* **настройки** (`%APPDATA%\WinExplorerPlus\settings.json`):
-  `autosave.enabled`, `autosave.poll_interval_ms` (1000), `autosave.debounce_ms`
-  (500), `startup.prompt_restore` (true); значения вне разумных границ
-  клампятся, битый JSON уходит в `corrupt/` и заменяется дефолтами;
-* **выход**: «Exit» в меню или `WM_CLOSE` скрытому окну класса `WxpTrayWindow`;
-* логи: `%APPDATA%\WinExplorerPlus\logs\wxp-desktop.log.YYYY-MM-DD`.
+Everything is stored under `%APPDATA%\WinExplorerPlus`:
 
-Иконка трея пока стандартная (`IDI_APPLICATION`); собственный значок — в следующих фазах.
-Оверлей-полоса — рабочий прототип: адаптивная раскладка, overflow-скролл и анимации
-уже есть; правого клика/контекстного меню и accessibility-слоя пока нет (пункт 5.4,
-фаза 6); многомониторный/высокий DPI-кейс оверлея live не проверялся. Нативная
-полоса под оверлеем остаётся нетронутой, но её hover/scroll в перекрытой области
-недоступны.
+- `session.json` — latest autosaved session;
+- `sessions/` — last five session snapshots;
+- `presets/<uuid>.json` — named presets;
+- `aliases.json` — live tab aliases and colors;
+- `settings.json` — autosave and startup settings;
+- `logs/` — application logs.
 
-## Тесты
+## Developer CLI
+
+The `wxp` binary is a development and diagnostics tool; the desktop app does not
+depend on it at runtime. It is useful for headless checks, scripting and
+reproducing bugs:
+
+```powershell
+wxp doctor [--json]
+wxp session capture|show|history|restore
+wxp preset save|list|show|restore|rename|rm|alias
+```
+
+Run `wxp <command> --help` for details.
+
+## Tests
 
 ```powershell
 cargo test --workspace
 cargo test -p wxp-explorer --features integration --test session_roundtrip -- --ignored --nocapture
 ```
 
-Интеграционный тест создаёт собственное временное окно Explorer, снимает его,
-закрывает и восстанавливает; чужие окна не затрагиваются.
+The integration test creates and closes its own temporary Explorer window and
+does not touch other windows.
 
-## Структура
+## Project layout
 
 ```
+assets/
+  icon.ico                  multi-size executable, tray and window icon
+  logo.png                  transparent logo source
+  logo-with-background.png  logo on white background
+  wallpaper.jpeg            README banner
 crates/
-  core/       домен, порты, сценарии (без Windows и без I/O)
-  logging/    общий init tracing для бинарей (файл + stderr)
-  store/      JSON-хранилище, атомарная запись, schema, настройки
-  explorer/   COM + UI Automation + Win32
-  cli/        бинарь wxp (сессии, пресеты, диагностика)
-  desktop/    бинарь wxp-desktop (трей, автозапуск, автоснимок, настройки, палитра, алиасы/тултип, оверлей)
+  core/       domain model, ports and services (no Windows, no I/O)
+  logging/    shared tracing setup
+  store/      JSON storage, atomic writes and settings
+  explorer/   COM, UI Automation and Win32 adapter
+  cli/        wxp developer/diagnostics CLI
+  desktop/    wxp-desktop tray app, palette, settings, dialogs and overlay
 docs/
-  research.md     исследование и проверенные факты
-  architecture.md границы, модель, потоки, тесты
-  roadmap.md      фазы, задачи, критерии приёмки
+  architecture.md  architecture and boundaries
+  roadmap.md       phases and implementation plan
+  metrics.md       measurements and live-check notes
+  research.md      Windows Explorer research
 ```
 
-## Принципы
+## Current limitations
 
-* ядро не знает про Windows — только домен и порты;
-* `IShellWindows` для чтения состава (2–20 мс); UIA — для активной вкладки, геометрии и действий;
-* планирование восстановления — чистая функция, отдельно от исполнения;
-* никакого `tokio`, никаких глобальных состояний, никаких `utils`;
-* `unwrap`/`expect` запрещены в библиотеках (см. `clippy.toml`).
+- The tab strip overlay is a prototype: it has no right-click context menu or
+  accessibility layer yet, and multi-monitor/high-DPI setups have not been live
+  tested.
+- Native hover/scroll over the covered part of Explorer's tab strip is not
+  available.
+- Windows 11 only.
 
-## Документация
+## Documentation
 
-* [Исследование](docs/research.md)
-* [Архитектура](docs/architecture.md)
-* [План разработки](docs/roadmap.md)
-* [Метрики](docs/metrics.md)
-* [ADR-0001](docs/adr/0001-architecture.md)
-* Правила для агентов: [`AGENTS.md`](AGENTS.md) и [`.opencode/skills/rust-best-practices`](.opencode/skills/rust-best-practices/SKILL.md)
+- [Architecture](docs/architecture.md)
+- [Roadmap](docs/roadmap.md)
+- [Metrics](docs/metrics.md)
+- [Research](docs/research.md)
+- [ADR-0001](docs/adr/0001-architecture.md)
 
-## Лицензия
+## License
 
 MIT.
