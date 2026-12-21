@@ -642,7 +642,11 @@ impl Palette {
         self.activating = false;
     }
 
-    /// Hides the palette without destroying it.
+    /// Hides the palette without destroying it and releases the resources
+    /// that depend on the visible window: the Direct2D render target, brushes,
+    /// DirectWrite formats and cached palette data. They are recreated on the
+    /// next `open`/paint, so a closed palette does not retain a full-size
+    /// software surface in memory.
     pub fn hide(&mut self) {
         if !self.open {
             return;
@@ -658,6 +662,15 @@ impl Palette {
                 self.caret_timer = false;
             }
         }
+        self.target = None;
+        self.target_size = (0, 0);
+        self.brushes = None;
+        self.formats = None;
+        self.data = PaletteData::default();
+        self.items = Vec::new();
+        self.query = String::new();
+        self.selected = 0;
+        self.scroll = 0;
     }
 
     /// Destroys the window (called on application shutdown).
