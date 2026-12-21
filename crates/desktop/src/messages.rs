@@ -14,3 +14,5 @@ pub const WM_APP_PROMPT_RESTORE: u32 = WM_APP + 4;
 pub const WM_APP_PALETTE_REFRESH: u32 = WM_APP + 5;
 /// lParam is a `Box<RestoreProgressEvent>` pointer; update the restore-progress toast.
 pub const WM_APP_RESTORE_PROGRESS: u32 = WM_APP + 6;
+/// lParam is a `Box<SavePresetCandidates>` pointer; choose or save a preset.
+pub const WM_APP_SAVE_PRESET_CANDIDATES: u32 = WM_APP + 7;

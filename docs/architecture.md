@@ -208,7 +208,11 @@ pub struct Environment { pub monitors: Vec<MonitorInfo> }
 Пресет описывает одно рабочее окно Explorer со всеми его вкладками: `PresetService::save_current`
 берёт верхнее не свёрнутое окно (Z-order из `Explorer::windows()`), а `window`-снимок
 остаётся в формате `Vec<WindowSnapshot>` ради совместимости со старыми многооконными
-пресетами. Сессия по-прежнему хранит все окна. Вкладки не имеют стабильных id. При изменении состава нужно сохранять алиасы:
+пресетами. `PresetService::save_window` сохраняет явно выбранный `WindowHandle`
+(проверяя, что окно ещё существует и содержит вкладки). Десктоп при нескольких окнах
+показывает модальный picker (`window_picker.rs`) с окнами в Z-order (верхнее первым),
+активной вкладкой/локацией и числом вкладок; при одном окне сохраняет его сразу.
+Сессия по-прежнему хранит все окна. Вкладки не имеют стабильных id. При изменении состава нужно сохранять алиасы:
 
 ```rust
 pub fn reconcile(old: &[TabSnapshot], new: &[TabSnapshot]) -> Vec<Option<usize>>;
@@ -293,6 +297,8 @@ impl PresetService<'_> {
 
     // требуют Explorer:
     pub fn save_current(&self, explorer: &dyn Explorer, name: &str) -> Result<Preset, PresetError>;
+    pub fn save_window(&self, explorer: &dyn Explorer, name: &str, window: WindowHandle)
+        -> Result<Preset, PresetError>;
     pub fn restore(&self, explorer: &dyn Explorer, query: &str,
         p: &RestorePolicy, sink: &dyn RestoreSink) -> Result<RestoreReport, PresetError>;
 }
@@ -307,7 +313,10 @@ impl PresetService<'_> {
 Разрешение ссылки на пресет (`resolve`): точное имя без учёта регистра → полный UUID →
 hex-префикс UUID (дефисы игнорируются, минимум 4 символа). Неоднозначный префикс —
 `PresetError::Ambiguous { matches }`, CLI печатает кандидатов и выходит с кодом 2.
-Дубли имён (без учёта регистра) запрещены в `save_current` и `rename`.
+Дубли имён (без учёта регистра) запрещены в `save_current`, `save_window` и `rename`.
+`save_window` проверяет, что выбранное окно ещё живо и содержит вкладки (иначе
+`PresetError::WindowUnavailable`), и берёт геометрию из совпадающего `WindowInfo`.
+`save_current` остаётся для CLI и сохраняет верхнее не свёрнутое окно.
 `set_alias` принимает сквозной 0-based индекс вкладки по всему пресету.
 
 Автоснимок: `AutosaveTracker` (чистая машина состояний, время передаётся снаружи) сравнивает
@@ -557,6 +566,9 @@ crates/desktop/src/
 │                      // прогресс-бар, автоскрытие по таймеру, WM_APP_RESTORE_PROGRESS)
 ├─ message_dialog.rs  // кастомные модальные подтверждения/алерты (Direct2D/DirectWrite,
 │                     // destructive/error варианты, wrap-текст, клавиатура, fallback MessageBox)
+├─ window_picker.rs   // модальный выбор окна Explorer для сохранения пресета (Direct2D/DirectWrite,
+│                     // список в Z-order, вкладки/локация/свёрнутость, клавиатура/мышь/колесо, темы)
+├─ location_text.rs   // человекочитаемая локация вкладки для вторичных строк UI (без raw CLSID)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
 ├─ clipboard.rs       // копирование текста в буфер обмена (Win32 clipboard API)
 ├─ status.rs          // потокобезопасная строка статуса + PostMessage(WM_APP_STATUS)
@@ -572,7 +584,9 @@ crates/desktop/src/
   `Box<NotifyPayload>` передаётся через lParam и освобождается в WndProc), `WM_APP_TRAY`
   (клик по иконке), `WM_APP_PROMPT_RESTORE` (стартовый вопрос после ребута),
   `WM_APP_RESTORE_PROGRESS` (обновить тост прогресса восстановления; `Box<RestoreProgressEvent>`
-  в lParam, освобождается в WndProc).
+  в lParam, освобождается в WndProc), `WM_APP_SAVE_PRESET_CANDIDATES` (фоновый сбор окон
+  для сохранения пресета завершён; `Box<SavePresetCandidates>` в lParam несёт список окон и
+  `BusyGuard`, освобождается в WndProc).
 * Прогресс восстановления (`restore_progress.rs`): маленькое topmost no-activate окно
   `WxpRestoreProgress` (`WS_POPUP`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`,
   `WM_MOUSEACTIVATE=MA_NOACTIVATE`, `WM_NCCALCSIZE=0`, `WM_NCHITTEST=HTCLIENT`) в правом
@@ -599,6 +613,21 @@ crates/desktop/src/
   окно (`WM_NCHITTEST=HTCAPTION`), `Tab`/`Shift+Tab`/`Space`/`Enter`/`Esc`
   обрабатываются в `settings_wnd_proc` (поэтому `IsDialogMessageW` в главном цикле
   больше не нужен).
+* Сохранение пресета (`window_picker.rs`, `app.rs`): `Save current window as preset`
+  (палитра `>` и меню трея) запускает фоновый сбор окон через `collect_candidates`
+  (`Explorer::windows()` в Z-order, только окна с вкладками, активная вкладка/локация через
+  `location_text::display_location`, число вкладок, пометка Minimized). При 0 окнах —
+  уведомление об ошибке; при 1 окне — сохранение без диалога; при 2+ окнах — модальный
+  `WxpWindowPicker` (borderless Direct2D/DirectWrite, DWM transient/round, тема и accent
+  палитры, Segoe UI Variable + fallback, DPI `WM_DPICHANGED`, owner отключается на время
+  показа): строки с заголовком активной вкладки, локацией и числом вкладок, верхнее окно
+  выбрано по умолчанию и помечено `Topmost`; `Up/Down/Home/End/PgUp/PgDn`, `Enter`
+  подтверждает, `Esc` отменяет, `Tab`/`Shift+Tab` переключают фокус (список/Cancel/Save),
+  мышь выбирает строку, двойной клик подтверждает, колесо прокручивает список. После
+  подтверждения (или сразу для одного окна) фоновый поток вызывает
+  `PresetService::save_window` с автоименем `Preset YYYY-MM-DD HH-MM-SS` и суффиксом
+  `(2)..(10)` при совпадении имени; если окно исчезло до сохранения, приходит понятное
+  уведомление об ошибке. `BusyGuard` удерживается на время выбора и сохранения.
 * Подтверждения и алерты (`message_dialog.rs`): `MessageBoxW` заменён на `WxpMessageDialog`
   с тем же DWM backdrop/темой и Direct2D/DirectWrite-вёрсткой. Виды: `Confirm`
   (акцентный `?`, например восстановление сессии после ребута), `Destructive`

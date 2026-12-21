@@ -1,7 +1,10 @@
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::domain::{DomainError, Placement, Preset, PresetMeta, TabSnapshot, WindowSnapshot};
+use crate::domain::{
+    DomainError, ObservedTab, Placement, Preset, PresetMeta, TabSnapshot, WindowHandle, WindowInfo,
+    WindowSnapshot,
+};
 use crate::ports::{Explorer, ExplorerError, PresetStore, StoreError};
 
 use super::restore::{RestorePolicy, RestoreReport, RestoreSink, restore_windows};
@@ -42,14 +45,17 @@ pub enum PresetError {
 
     #[error("there are no Explorer windows to save")]
     NoWindows,
+
+    #[error("the Explorer window {0} is no longer available or has no tabs")]
+    WindowUnavailable(WindowHandle),
 }
 
 /// Named, persisted presets: capture, list, resolve, rename, delete, aliases
 /// and restore.
 ///
-/// Only [`PresetService::save_current`] and [`PresetService::restore`] need an
-/// [`Explorer`]; the rest works with the store alone (so the CLI can list or
-/// rename presets without touching COM).
+/// Only [`PresetService::save_current`], [`PresetService::save_window`] and
+/// [`PresetService::restore`] need an [`Explorer`]; the rest works with the
+/// store alone (so the CLI can list or rename presets without touching COM).
 pub struct PresetService<'a> {
     presets: &'a dyn PresetStore,
 }
@@ -66,7 +72,8 @@ impl<'a> PresetService<'a> {
     /// the topmost non-minimized Explorer window is chosen (the order returned
     /// by `Explorer::windows()` follows the window Z-order), with minimized
     /// windows used as a fallback when no visible window exists. Existing
-    /// multi-window preset files remain readable and restorable.
+    /// multi-window preset files remain readable and restorable. Interactive
+    /// callers that want an explicit choice should use [`Self::save_window`].
     pub fn save_current(&self, explorer: &dyn Explorer, name: &str) -> Result<Preset, PresetError> {
         let name = self.ensure_name_available(name, None)?;
         let now = unix_now();
@@ -81,30 +88,60 @@ impl<'a> PresetService<'a> {
             if observed.is_empty() {
                 continue;
             }
-            let active = explorer
-                .active_tab(window.handle)?
-                .unwrap_or(0)
-                .min(observed.len() - 1);
-            let tabs: Vec<TabSnapshot> = observed
-                .into_iter()
-                .map(|tab| TabSnapshot::new(tab.location, tab.title))
-                .collect();
-            let snapshot = WindowSnapshot::new(tabs, active)?.with_geometry(
-                Some(window.bounds),
-                window.placement,
-                window.monitor,
-            );
-            let preset = Preset::new(&name, vec![snapshot], Uuid::new_v4(), now)?;
-            self.presets.save(&preset)?;
-            tracing::info!(
-                preset = %preset.name,
-                windows = preset.windows.len(),
-                tabs = preset.tab_count(),
-                "preset saved"
-            );
-            return Ok(preset);
+            let snapshot = capture_window(explorer, &window, observed)?;
+            return self.store_preset(&name, snapshot, now);
         }
         Err(PresetError::NoWindows)
+    }
+
+    /// Captures the Explorer window identified by `window` and stores it as a
+    /// new single-window preset with a fresh id.
+    ///
+    /// The handle is revalidated before writing: a window that has closed or
+    /// has no tabs is rejected with [`PresetError::WindowUnavailable`], and a
+    /// window missing from `Explorer::windows()` is likewise rejected. Geometry
+    /// (bounds, placement, monitor) is taken from the matching `WindowInfo`,
+    /// while tabs and the active tab are read from the live window.
+    pub fn save_window(
+        &self,
+        explorer: &dyn Explorer,
+        name: &str,
+        window: WindowHandle,
+    ) -> Result<Preset, PresetError> {
+        let name = self.ensure_name_available(name, None)?;
+        let now = unix_now();
+        let observed = match explorer.tabs(window) {
+            Ok(tabs) => tabs,
+            Err(ExplorerError::WindowGone) => return Err(PresetError::WindowUnavailable(window)),
+            Err(error) => return Err(error.into()),
+        };
+        if observed.is_empty() {
+            return Err(PresetError::WindowUnavailable(window));
+        }
+        let info = explorer
+            .windows()?
+            .into_iter()
+            .find(|info| info.handle == window)
+            .ok_or(PresetError::WindowUnavailable(window))?;
+        let snapshot = capture_window(explorer, &info, observed)?;
+        self.store_preset(&name, snapshot, now)
+    }
+
+    fn store_preset(
+        &self,
+        name: &str,
+        snapshot: WindowSnapshot,
+        now: i64,
+    ) -> Result<Preset, PresetError> {
+        let preset = Preset::new(name, vec![snapshot], Uuid::new_v4(), now)?;
+        self.presets.save(&preset)?;
+        tracing::info!(
+            preset = %preset.name,
+            windows = preset.windows.len(),
+            tabs = preset.tab_count(),
+            "preset saved"
+        );
+        Ok(preset)
     }
 
     /// Lists preset metadata (sorted by the store, name first).
@@ -226,6 +263,28 @@ impl<'a> PresetService<'a> {
         }
         Ok(validated)
     }
+}
+
+/// Builds the single-window snapshot shared by both save paths. The caller
+/// must pass a non-empty `observed` list.
+fn capture_window(
+    explorer: &dyn Explorer,
+    info: &WindowInfo,
+    observed: Vec<ObservedTab>,
+) -> Result<WindowSnapshot, PresetError> {
+    let active = explorer
+        .active_tab(info.handle)?
+        .unwrap_or(0)
+        .min(observed.len().saturating_sub(1));
+    let tabs: Vec<TabSnapshot> = observed
+        .into_iter()
+        .map(|tab| TabSnapshot::new(tab.location, tab.title))
+        .collect();
+    Ok(WindowSnapshot::new(tabs, active)?.with_geometry(
+        Some(info.bounds),
+        info.placement,
+        info.monitor.clone(),
+    ))
 }
 
 fn resolve_in(metas: &[PresetMeta], query: &str) -> Result<Uuid, PresetError> {
@@ -428,6 +487,105 @@ mod tests {
             error,
             PresetError::Domain(DomainError::InvalidName(_))
         ));
+    }
+
+    #[test]
+    fn save_window_captures_the_requested_handle_even_when_not_topmost() {
+        let store = MemoryPresetStore::default();
+        let service = PresetService::new(&store);
+        let top_bounds = PixelRect::new(10, 20, 800, 600).expect("rect");
+        let chosen_bounds = PixelRect::new(50, 60, 700, 500).expect("rect");
+        let explorer = FakeExplorer::new(primary_only())
+            .with_window_placement(
+                0x100,
+                &[r"C:\Top", r"C:\TopTwo"],
+                Some(1),
+                top_bounds,
+                Placement::Maximized,
+            )
+            .with_window_placement(
+                0x110,
+                &[r"C:\Other", r"C:\OtherTwo", r"C:\OtherThree"],
+                Some(2),
+                chosen_bounds,
+                Placement::Normal,
+            )
+            .with_window_placement(
+                0x120,
+                &[r"C:\Minimized"],
+                Some(0),
+                top_bounds,
+                Placement::Minimized,
+            );
+        let chosen = WindowHandle::new(0x110).expect("handle");
+
+        let saved = service
+            .save_window(&explorer, "  Work  ", chosen)
+            .expect("save");
+
+        assert_eq!(saved.name, "Work");
+        assert_eq!(saved.windows.len(), 1);
+        assert_eq!(saved.tab_count(), 3);
+        assert_eq!(saved.windows[0].active_tab, 2);
+        assert_eq!(saved.windows[0].tabs[0].location, loc(r"C:\Other"));
+        assert_eq!(saved.windows[0].tabs[2].location, loc(r"C:\OtherThree"));
+        assert_eq!(saved.windows[0].bounds, Some(chosen_bounds));
+        assert_eq!(saved.windows[0].placement, Placement::Normal);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn save_window_rejects_gone_or_tabless_handles() {
+        let store = MemoryPresetStore::default();
+        let service = PresetService::new(&store);
+        let explorer = FakeExplorer::new(primary_only())
+            .with_window(0x100, &[r"C:\Windows"], Some(0), bounds())
+            .with_window(0x110, &[], Some(0), bounds())
+            .with_vanished_window(0x120, bounds());
+
+        let empty = WindowHandle::new(0x110).expect("handle");
+        let error = service
+            .save_window(&explorer, "Empty", empty)
+            .expect_err("tabless window");
+        assert!(matches!(
+            error,
+            PresetError::WindowUnavailable(handle) if handle == empty
+        ));
+
+        let vanished = WindowHandle::new(0x120).expect("handle");
+        let error = service
+            .save_window(&explorer, "Gone", vanished)
+            .expect_err("vanished window");
+        assert!(matches!(
+            error,
+            PresetError::WindowUnavailable(handle) if handle == vanished
+        ));
+
+        let missing = WindowHandle::new(0x999).expect("handle");
+        let error = service
+            .save_window(&explorer, "Missing", missing)
+            .expect_err("unknown handle");
+        assert!(matches!(
+            error,
+            PresetError::WindowUnavailable(handle) if handle == missing
+        ));
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn save_window_rejects_duplicate_names_case_insensitively() {
+        let store = MemoryPresetStore::default();
+        let service = PresetService::new(&store);
+        let explorer = explorer();
+        let first = WindowHandle::new(0x110).expect("handle");
+        let second = WindowHandle::new(0x100).expect("handle");
+
+        service.save_window(&explorer, "Work", first).expect("save");
+        let error = service
+            .save_window(&explorer, " work ", second)
+            .expect_err("duplicate must fail");
+        assert!(matches!(error, PresetError::NameTaken(_)));
+        assert_eq!(store.len(), 1);
     }
 
     #[test]

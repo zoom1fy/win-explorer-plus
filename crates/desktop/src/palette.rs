@@ -57,6 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR};
 
 use crate::app::App;
+use crate::location_text::display_location;
 use crate::messages::WM_APP_PALETTE_REFRESH;
 use crate::tab_colors::color_rgb;
 use crate::tab_index::{PaletteCommand, PaletteData, PaletteItem, TabEntry, filter_items};
@@ -1674,31 +1675,6 @@ fn gray(value: f32) -> D2D1_COLOR_F {
     rgb(value, value, value)
 }
 
-/// Human-readable location for the palette's secondary line. Shell namespace
-/// GUIDs (`shell:::{...}`) are intentionally omitted; the localized tab title
-/// already describes them better than the raw CLSID.
-fn display_location(location: &Location) -> Option<String> {
-    match location {
-        Location::Path(path) => Some(path.to_string_lossy().into_owned()),
-        Location::ShellItem(_) => None,
-        Location::Raw(raw) => {
-            let bytes = raw.as_bytes();
-            if bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"shell:") {
-                let rest = raw[6..].trim();
-                if rest.is_empty() || rest.starts_with("::{") {
-                    None
-                } else {
-                    Some(rest.to_owned())
-                }
-            } else if raw.starts_with("::{") {
-                None
-            } else {
-                Some(raw.clone())
-            }
-        }
-    }
-}
-
 /// Appends `ch` to `query`, enforcing a character limit when editing labels.
 fn append_query_char(query: &mut String, ch: char, limit: Option<usize>) -> bool {
     if limit.is_some_and(|max| query.chars().count() >= max) {
@@ -1726,22 +1702,5 @@ mod tests {
         let mut search = "a".repeat(MAX_LABEL_CHARS);
         assert!(append_query_char(&mut search, 'b', None));
         assert_eq!(search.chars().count(), MAX_LABEL_CHARS + 1);
-    }
-
-    #[test]
-    fn shell_namespace_locations_do_not_show_raw_clsids() {
-        let home = Location::parse("shell:::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}")
-            .expect("home moniker");
-        assert_eq!(display_location(&home), None);
-
-        let this_pc =
-            Location::parse("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").expect("namespace guid");
-        assert_eq!(display_location(&this_pc), None);
-
-        let downloads = Location::parse("shell:Downloads").expect("moniker");
-        assert_eq!(display_location(&downloads).as_deref(), Some("Downloads"));
-
-        let path = Location::parse(r"C:\Windows").expect("path");
-        assert_eq!(display_location(&path).as_deref(), Some(r"C:\Windows"));
     }
 }

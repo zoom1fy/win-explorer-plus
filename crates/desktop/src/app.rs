@@ -21,9 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 use wxp_core::{
-    Explorer, PresetError, PresetMeta, PresetService, PresetStore, RestorePolicy, RestoreReport,
-    RestoreSink, RestoreWarning, SessionService, SessionSnapshot, SessionSource, SessionStore,
-    TabColor, TabSlot, WindowHandle, WindowSnapshot, restore_windows, validate_alias,
+    Explorer, ExplorerError, PresetError, PresetMeta, PresetService, PresetStore, RestorePolicy,
+    RestoreReport, RestoreSink, RestoreWarning, SessionService, SessionSnapshot, SessionSource,
+    SessionStore, TabColor, TabSlot, WindowHandle, WindowSnapshot, restore_windows, validate_alias,
 };
 use wxp_explorer::ExplorerClient;
 use wxp_store::{FileAliasStore, FilePresetStore, FileSessionStore, Paths, Settings};
@@ -34,7 +34,7 @@ use crate::clipboard;
 use crate::message_dialog;
 use crate::messages::{
     WM_APP_NOTIFY, WM_APP_PALETTE_REFRESH, WM_APP_PROMPT_RESTORE, WM_APP_RESTORE_PROGRESS,
-    WM_APP_STATUS, WM_APP_TRAY,
+    WM_APP_SAVE_PRESET_CANDIDATES, WM_APP_STATUS, WM_APP_TRAY,
 };
 use crate::monitor::{MonitorContext, MonitorHandle};
 use crate::palette::Palette;
@@ -48,6 +48,7 @@ use crate::tab_index::{
 use crate::tab_overlay::{OverlayHoverRegistry, TabOverlayHandle};
 use crate::tray::Tray;
 use crate::win;
+use crate::window_picker::{WindowCandidate, collect_candidates, pick};
 
 const MENU_PALETTE: usize = 1006;
 const MENU_RESTORE_LAST: usize = 1001;
@@ -108,6 +109,39 @@ struct BusyGuard(Arc<AtomicBool>);
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Candidate window list sent from the gather thread back to the tray window.
+///
+/// The busy guard travels with the payload so the flag stays set while the
+/// modal picker is open and is released if the user cancels or gathering
+/// fails.
+struct SavePresetCandidates {
+    result: Result<Vec<WindowCandidate>, ExplorerError>,
+    guard: BusyGuard,
+}
+
+impl SavePresetCandidates {
+    fn post(self, hwnd_raw: isize) {
+        let raw = Box::into_raw(Box::new(self));
+        // SAFETY: ownership of the boxed payload moves to the window procedure
+        // via WM_APP_SAVE_PRESET_CANDIDATES and is reclaimed there; on failure
+        // it is reclaimed here (dropping the guard releases the busy flag).
+        let posted = unsafe {
+            PostMessageW(
+                Some(win::hwnd(hwnd_raw)),
+                WM_APP_SAVE_PRESET_CANDIDATES,
+                WPARAM(0),
+                LPARAM(raw as isize),
+            )
+        };
+        if posted.is_err() {
+            // SAFETY: the message was not queued, so the allocation is still ours.
+            unsafe {
+                drop(Box::from_raw(raw));
+            }
+        }
     }
 }
 
@@ -814,6 +848,49 @@ impl App {
             return;
         };
         let client = Arc::clone(&self.client);
+        let hwnd = self.hwnd_raw();
+
+        thread::spawn(move || {
+            let result = collect_candidates(client.as_ref());
+            SavePresetCandidates { result, guard }.post(hwnd);
+        });
+    }
+
+    fn finish_save_preset_gather(&mut self, payload: SavePresetCandidates) {
+        let SavePresetCandidates { result, guard } = payload;
+        let candidates = match result {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!(%error, "failed to list Explorer windows for preset save");
+                self.tray.notify(
+                    APP_TITLE,
+                    &format!("Could not save the preset: {error}"),
+                    true,
+                );
+                return;
+            }
+        };
+
+        match candidates.as_slice() {
+            [] => {
+                let error = PresetError::NoWindows;
+                self.tray.notify(
+                    APP_TITLE,
+                    &format!("Could not save the preset: {error}"),
+                    true,
+                );
+            }
+            [single] => self.save_preset_window(single.handle(), guard),
+            many => {
+                if let Some(handle) = pick(Some(self.hwnd), many) {
+                    self.save_preset_window(handle, guard);
+                }
+            }
+        }
+    }
+
+    fn save_preset_window(&self, handle: WindowHandle, guard: BusyGuard) {
+        let client = Arc::clone(&self.client);
         let paths = self.paths.clone();
         let hwnd = self.hwnd_raw();
 
@@ -830,7 +907,7 @@ impl App {
                 } else {
                     format!("{base} ({attempt})")
                 };
-                match service.save_current(client.as_ref(), &name) {
+                match service.save_window(client.as_ref(), &name, handle) {
                     Ok(preset) => {
                         saved = Some(preset);
                         break;
@@ -1737,6 +1814,12 @@ pub unsafe extern "system" fn tray_wnd_proc(
             // SAFETY: lParam is the pointer produced by `Box::into_raw(RestoreProgressEvent::post)`.
             let event = unsafe { Box::from_raw(lparam.0 as *mut RestoreProgressEvent) };
             app.apply_restore_progress(*event);
+            LRESULT(0)
+        }
+        WM_APP_SAVE_PRESET_CANDIDATES => {
+            // SAFETY: lParam is the pointer produced by `Box::into_raw(SavePresetCandidates::post)`.
+            let payload = unsafe { Box::from_raw(lparam.0 as *mut SavePresetCandidates) };
+            app.finish_save_preset_gather(*payload);
             LRESULT(0)
         }
         WM_APP_PROMPT_RESTORE => {

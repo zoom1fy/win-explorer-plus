@@ -28,6 +28,7 @@ mod app_icon;
 mod autostart;
 mod clipboard;
 mod folder_icon;
+mod location_text;
 mod message_dialog;
 mod messages;
 mod monitor;
@@ -42,6 +43,7 @@ mod tab_index;
 mod tab_overlay;
 mod tray;
 mod win;
+mod window_picker;
 
 const TRAY_CLASS: &str = "WxpTrayWindow";
 const TRAY_TITLE: &str = "WinExplorer+ Tray";

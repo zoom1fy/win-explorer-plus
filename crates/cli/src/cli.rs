@@ -70,7 +70,7 @@ pub enum SessionCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum PresetCommand {
-    /// Capture the current Explorer windows and tabs as a named preset.
+    /// Capture the topmost non-minimized Explorer window and its tabs as a named preset.
     Save {
         /// Preset name (unique, case-insensitive, up to 120 characters).
         name: String,

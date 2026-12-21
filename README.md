@@ -32,8 +32,12 @@ UI Automation APIs, then restores them on demand.
   hides itself automatically without stealing focus.
 - **Settings window** — toggle autostart, restore prompt and autosave; the Data
   folder card can open the data folder or copy its path to the clipboard.
-- **Presets** — save the current Explorer window with all its tabs as a named
-  preset; restore, rename and delete presets from the tray menu or the palette.
+- **Presets** — save an Explorer window with all its tabs as a preset and
+  restore, rename or delete presets from the tray menu or the palette. With one
+  window open it is saved directly; with several windows a picker lists them
+  topmost first (with tab location and tab count) so you choose the one to
+  capture. The CLI `wxp preset save <name>` saves the topmost non-minimized
+  window.
 - **Command palette** — press `Ctrl+Shift+E` to search all open tabs by title or
   path and jump to them. Type `>` to switch to commands (restore/save session,
   save preset, open settings) and to manage presets.
@@ -90,6 +94,8 @@ $env:WXP_DATA_DIR = "$env:TEMP\wxp-check"
 | Palette | `Del` | Delete selected preset |
 | Palette | `Ctrl+Del` | Close selected tab |
 | Palette | `Esc` | Close palette or cancel editing |
+| Window picker | `↑` `↓` / `Home` `End` / `PgUp` `PgDn` | Choose the Explorer window to save |
+| Window picker | `Enter` / `Esc` / `Tab` | Save / cancel / switch focus (list, Cancel, Save) |
 | Overlay | Click / middle click | Switch to tab / close tab |
 | Overlay | `+` / wheel / `‹ ›` | Open tab / scroll compact tabs |
 | Overlay | Right-click tab / strip | Tab context menu (rename, color, copy path, …) / New tab |
@@ -121,7 +127,9 @@ wxp session capture|show|history|restore
 wxp preset save|list|show|restore|rename|rm|alias
 ```
 
-Run `wxp <command> --help` for details.
+Run `wxp <command> --help` for details. `wxp preset save <name>` captures the
+topmost non-minimized Explorer window (the desktop app shows a picker when
+several windows are open).
 
 ## Tests
 
