@@ -5,6 +5,13 @@ fn main() {
     {
         let mut resource = tauri_winres::WindowsResource::new();
         resource.set_icon_with_id("../../assets/icon.ico", "1");
+        resource
+            .set("ProductName", "WinExplorer+")
+            .set("FileDescription", "WinExplorer+ developer CLI")
+            .set("CompanyName", "WinExplorer+")
+            .set("LegalCopyright", "Copyright (c) 2026 Ivan")
+            .set("OriginalFilename", "wxp.exe")
+            .set("InternalName", "wxp");
         if let Err(error) = resource.compile() {
             panic!("failed to compile Windows resources: {error}");
         }

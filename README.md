@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT">
   <img src="https://img.shields.io/badge/rust-1.97.1-orange.svg" alt="Rust 1.97.1">
   <img src="https://img.shields.io/badge/platform-Windows%2011-0078D4.svg" alt="Platform: Windows 11">
-  <!-- <img src="https://img.shields.io/badge/version-0.1.0-blue.svg" alt="Version 0.1.0"> -->
+  <img src="https://img.shields.io/github/v/release/zoom1fy/win-explorer-plus?label=version" alt="Version">
 </p>
 
 Sessions, presets, aliases and tab tools for Windows 11 File Explorer.
@@ -83,6 +83,31 @@ $env:WXP_DATA_DIR = "$env:TEMP\wxp-check"
 .\target\release\wxp-desktop.exe
 ```
 
+## Install
+
+Releases provide a per-user installer (`WinExplorerPlus-<version>-x64-setup.exe`)
+and a portable zip (`WinExplorerPlus-<version>-x64-portable.zip`). The installer
+needs no admin rights, adds a Start menu shortcut and uninstaller, and on
+uninstall offers to delete `%APPDATA%\WinExplorerPlus`. The portable zip is
+unpacked and run directly; delete its folder to remove it. Data lives in
+`%APPDATA%\WinExplorerPlus` unless `WXP_DATA_DIR` is set.
+
+## Build and release
+
+The version comes from `[workspace.package] version` in `Cargo.toml`; bump it,
+run `cargo check --workspace` to update `Cargo.lock`, commit and push a
+`v<version>` tag. `.github/workflows/release.yml` runs checks and publishes the
+GitHub release.
+
+```powershell
+pwsh -File scripts/build-release.ps1                 # installer + portable zip
+pwsh -File scripts/build-release.ps1 -SkipInstaller  # portable zip only
+```
+
+Local packaging requires Inno Setup 6. Signed releases use repository secrets
+`WINDOWS_CERTIFICATE` (base64 PFX) and `WINDOWS_CERTIFICATE_PASSWORD`; without
+them artifacts are unsigned. Output goes to `dist/`.
+
 ## Hotkeys
 
 | Context | Key | Action |
@@ -156,6 +181,11 @@ crates/
   explorer/   COM, UI Automation and Win32 adapter
   cli/        wxp developer/diagnostics CLI
   desktop/    wxp-desktop tray app, palette, settings, dialogs and overlay
+installer/
+  wxp.iss     Inno Setup 6 per-user installer script
+scripts/
+  build-release.ps1  release build, portable zip, installer and checksums
+  sign.ps1           signtool code signing and verification
 docs/
   architecture.md  architecture and boundaries
   roadmap.md       phases and implementation plan

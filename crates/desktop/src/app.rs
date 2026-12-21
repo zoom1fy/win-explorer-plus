@@ -524,6 +524,13 @@ impl App {
             append_item(menu, MF_SEPARATOR, 0, "");
             append_item(menu, MF_STRING, MENU_SETTINGS, "Settings…");
             append_item(menu, MF_STRING, MENU_EXIT, "Exit");
+            append_item(menu, MF_SEPARATOR, 0, "");
+            append_item(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                &format!("WinExplorer+ v{}", env!("CARGO_PKG_VERSION")),
+            );
 
             let mut point = POINT::default();
             let _ = GetCursorPos(&mut point);

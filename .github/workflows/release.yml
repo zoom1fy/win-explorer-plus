@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: build, sign and package
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content -Raw -Path Cargo.toml
+          $section = [regex]::Match($manifest, '(?ms)^\[workspace\.package\]\s*\r?\n(.*?)(?=^\[|\z)')
+          if (-not $section.Success) { throw 'workspace.package section not found in Cargo.toml' }
+          $match = [regex]::Match($section.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $match.Success) { throw 'workspace.package.version not found in Cargo.toml' }
+          $version = $match.Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match workspace version v$version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "WinExplorer+ version: $version"
+
+      - name: Check lockfile
+        run: cargo metadata --locked --format-version 1 | Out-Null
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (integration test)
+        run: cargo clippy -p wxp-explorer --features integration --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $existing = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $existing) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup' }
+          }
+
+      - name: Prepare signing certificate
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pfx = ''
+          if ($env:WINDOWS_CERTIFICATE) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'wxp-signing.pfx'
+            $bytes = [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE)
+            [System.IO.File]::WriteAllBytes($pfx, $bytes)
+            Write-Host 'Signing certificate prepared.'
+          }
+          else {
+            Write-Host '::warning title=Code signing skipped::WINDOWS_CERTIFICATE is not configured; release artifacts will be unsigned.'
+          }
+          "pfx=$pfx" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build and package
+        shell: pwsh
+        env:
+          SIGN_PFX: ${{ steps.signing.outputs.pfx }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          SIGN_TIMESTAMP_URL: ${{ vars.SIGN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $params = @{}
+          if ($env:SIGN_PFX) {
+            $params.CertificatePath = $env:SIGN_PFX
+            if ($env:WINDOWS_CERTIFICATE_PASSWORD) {
+              $params.CertificatePassword = $env:WINDOWS_CERTIFICATE_PASSWORD
+            }
+            if ($env:SIGN_TIMESTAMP_URL) {
+              $params.TimestampUrl = $env:SIGN_TIMESTAMP_URL
+            }
+          }
+          & "$env:GITHUB_WORKSPACE\scripts\build-release.ps1" @params
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinExplorerPlus-${{ steps.version.outputs.version }}-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem -LiteralPath 'dist' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw 'No release files in dist' }
+
+          $existing = $null
+          try {
+            $existing = & gh release view $env:RELEASE_TAG --json tagName 2>$null
+          }
+          catch {
+            $existing = $null
+          }
+
+          if ($LASTEXITCODE -eq 0 -and $existing) {
+            Write-Host "Release $env:RELEASE_TAG exists; uploading artifacts with --clobber."
+            $uploadArgs = @('release', 'upload', $env:RELEASE_TAG) + [string[]] $files + @('--clobber')
+            & gh @uploadArgs
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+          }
+          else {
+            $createArgs = @('release', 'create', $env:RELEASE_TAG) + [string[]] $files + @(
+              '--verify-tag',
+              '--title', $env:RELEASE_TAG,
+              '--generate-notes'
+            )
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          }
+
+      - name: Remove signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'wxp-signing.pfx'
+          if (Test-Path -LiteralPath $pfx) {
+            Remove-Item -LiteralPath $pfx -Force
+          }

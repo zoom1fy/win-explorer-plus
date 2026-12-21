@@ -600,7 +600,10 @@ impl SettingsWindow {
         set_brush_color(&brushes.text, theme.secondary);
         draw_text(
             target,
-            "WinExplorer+ · File Explorer companion",
+            &format!(
+                "WinExplorer+ v{} \u{00B7} File Explorer companion",
+                env!("CARGO_PKG_VERSION")
+            ),
             &formats.subtitle,
             &D2D_RECT_F {
                 left: 72.0 * scale,

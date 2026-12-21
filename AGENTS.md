@@ -29,7 +29,16 @@ crates/store      JSON persistence            (implements PresetStore/SessionSto
 crates/explorer   COM + UI Automation + Win32 (implements Explorer)
 crates/cli        `wxp` binary, composition root
 crates/desktop    `wxp-desktop` tray app, palette, alias tooltip, tab-strip overlay
+installer/        Inno Setup 6 installer script
+scripts/          release packaging + code-signing PowerShell scripts
 ```
+
+The version is defined once in `[workspace.package] version` in `Cargo.toml`
+and embedded into the binaries/Win32 resources (`FileVersion`/`ProductVersion`),
+shown in settings and the tray menu, and used for release artifact names.
+Releases are built by `.github/workflows/release.yml` on `v*` tags. After
+bumping the version, run `cargo check --workspace` and commit the updated
+`Cargo.lock` (the release workflow checks it with `--locked`).
 
 Dependencies point only inwards: adapters → core. Never import an adapter from
 `core`, never let `windows` types into `core`.
