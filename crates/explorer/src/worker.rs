@@ -20,6 +20,8 @@ const NAVIGATE_RETRY_INTERVAL: Duration = Duration::from_millis(80);
 /// Short-lived reuse of one `IShellWindows` pass across a snapshot/refresh
 /// cycle. Mutating actions invalidate it immediately.
 const SHELL_CACHE_TTL: Duration = Duration::from_millis(150);
+/// After a failed UIA active-tab query, wait this long before walking the tree again.
+const ACTIVE_TAB_RETRY: Duration = Duration::from_secs(2);
 /// `HRESULT_FROM_WIN32(ERROR_BUSY)`: a freshly created tab is still loading its
 /// start page, so `Navigate2` can transiently fail with "resource in use".
 const ERROR_BUSY_HRESULT: i32 = 0x8007_00AAu32 as i32;
@@ -38,6 +40,9 @@ pub(crate) struct Worker {
     /// Recently read active tab per window handle, shared by
     /// `tab_index_entries()` and `active_tab()` within one monitor cycle.
     active_tabs: HashMap<isize, (Instant, Option<usize>)>,
+    /// Windows whose UIA active-tab query recently failed; avoids repeating a
+    /// costly tree walk on every poll for minimized/background windows.
+    active_tab_failures: HashMap<isize, Instant>,
     /// Stock folder icons temporarily shown on freshly opened windows until
     /// their new Explorer process publishes its own icons.
     window_icons: Option<win32::WindowIcons>,
@@ -61,20 +66,45 @@ impl Worker {
             uia,
             shell_entries: None,
             active_tabs: HashMap::new(),
+            active_tab_failures: HashMap::new(),
             window_icons: None,
             _com: com,
         })
     }
 
-    fn shell_entries(&mut self) -> Result<Vec<ShellEntry>, ExplorerError> {
-        if let Some((cached_at, entries)) = &self.shell_entries {
+    fn ensure_shell_entries(&mut self) -> Result<(), ExplorerError> {
+        if let Some((cached_at, _)) = &self.shell_entries {
             if cached_at.elapsed() < SHELL_CACHE_TTL {
-                return Ok(entries.clone());
+                return Ok(());
             }
         }
-        let entries = com::shell_entries()?;
-        self.shell_entries = Some((Instant::now(), entries.clone()));
-        Ok(entries)
+        let previous = self.shell_entries.take().map(|(_, entries)| entries);
+        let entries = com::shell_entries_reusing(previous.as_deref())?;
+        self.shell_entries = Some((Instant::now(), entries));
+        Ok(())
+    }
+
+    fn shell_entries(&mut self) -> Result<Vec<ShellEntry>, ExplorerError> {
+        self.ensure_shell_entries()?;
+        Ok(self
+            .shell_entries
+            .as_ref()
+            .map(|(_, entries)| entries.clone())
+            .unwrap_or_default())
+    }
+
+    fn shell_tab_count(&mut self, handle: isize) -> Result<usize, ExplorerError> {
+        self.ensure_shell_entries()?;
+        Ok(self
+            .shell_entries
+            .as_ref()
+            .map(|(_, entries)| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.handle == handle)
+                    .count()
+            })
+            .unwrap_or(0))
     }
 
     fn invalidate_shell_entries(&mut self) {
@@ -83,6 +113,7 @@ impl Worker {
 
     fn invalidate_active_tabs(&mut self) {
         self.active_tabs.clear();
+        self.active_tab_failures.clear();
     }
 
     fn uia(&mut self) -> Result<&mut Uia, ExplorerError> {
@@ -93,6 +124,10 @@ impl Worker {
         let started = Instant::now();
         let entries = self.shell_entries()?;
         let with_browsers: HashSet<isize> = entries.iter().map(|entry| entry.handle).collect();
+        self.active_tabs
+            .retain(|handle, _| with_browsers.contains(handle));
+        self.active_tab_failures
+            .retain(|handle, _| with_browsers.contains(handle));
         let mut windows = Vec::new();
 
         for handle in win32::enum_explorer_windows() {
@@ -249,10 +284,33 @@ impl Worker {
             return Err(ExplorerError::WindowGone);
         }
         let handle = window.get();
+        let tab_count = self.shell_tab_count(handle)?;
+        if tab_count <= 1 {
+            // A single tab is always active; avoid an expensive UIA round-trip.
+            return Ok((tab_count == 1).then_some(0));
+        }
+        if win32::is_minimized(handle) {
+            // Minimized windows may not expose their XAML tab strip; reuse the
+            // last known active tab instead of walking UIA on every poll.
+            return Ok(self
+                .active_tabs
+                .get(&handle)
+                .and_then(|(_, active)| *active));
+        }
         if let Some((cached_at, active)) = self.active_tabs.get(&handle) {
             if cached_at.elapsed() < SHELL_CACHE_TTL {
                 return Ok(*active);
             }
+        }
+        if self
+            .active_tab_failures
+            .get(&handle)
+            .is_some_and(|failed_at| failed_at.elapsed() < ACTIVE_TAB_RETRY)
+        {
+            return Ok(self
+                .active_tabs
+                .get(&handle)
+                .and_then(|(_, active)| *active));
         }
         let started = Instant::now();
         let Some(uia) = self.uia.as_mut() else {
@@ -260,6 +318,7 @@ impl Worker {
         };
         match uia.active_tab(handle) {
             Ok(active) => {
+                self.active_tab_failures.remove(&handle);
                 self.active_tabs.insert(handle, (Instant::now(), active));
                 tracing::debug!(
                     window = %window,
@@ -272,7 +331,8 @@ impl Worker {
             Err(error) => {
                 // Minimized windows may not expose their XAML tab strip.
                 // The active tab is a hint, never a reason to fail a capture;
-                // errors are not cached so the next call can retry.
+                // back off so the next poll skips the expensive tree walk.
+                self.active_tab_failures.insert(handle, Instant::now());
                 self.active_tabs.remove(&handle);
                 tracing::debug!(
                     window = %window,

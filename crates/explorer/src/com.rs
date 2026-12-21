@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch,
 };
@@ -103,21 +104,47 @@ pub(crate) fn shell_handles() -> Result<Vec<isize>, ExplorerError> {
 }
 
 /// Enumerates all shell browsers with their names and canonical locations.
-pub(crate) fn shell_entries() -> Result<Vec<ShellEntry>, ExplorerError> {
+///
+/// `previous` holds entries from the previous refresh. Resolving a virtual
+/// folder's canonical `::{CLSID}` path through the browser DOM is expensive
+/// (several cross-process COM calls), so it is reused while the same window
+/// slot keeps the same display name and still reports an empty `LocationURL`.
+pub(crate) fn shell_entries_reusing(
+    previous: Option<&[ShellEntry]>,
+) -> Result<Vec<ShellEntry>, ExplorerError> {
     let (windows, count) = shell_windows()?;
     let mut entries = Vec::with_capacity(count.max(0) as usize);
+    let mut ordinals: HashMap<isize, usize> = HashMap::new();
     for index in 0..count {
         let browser = browser_at(&windows, index)?;
-        entries.push(describe_browser(&browser)?);
+        // SAFETY: `browser` is a valid interface pointer.
+        let handle = unsafe { browser.HWND() }
+            .map_err(|error| ExplorerError::com("IWebBrowser2::HWND", error.code().0))?
+            .0;
+        let ordinal = ordinals.entry(handle).or_insert(0);
+        let slot = *ordinal;
+        *ordinal += 1;
+        let reusable = previous.and_then(|entries| {
+            entries
+                .iter()
+                .filter(|entry| entry.handle == handle)
+                .nth(slot)
+        });
+        entries.push(describe_browser(&browser, handle, reusable)?);
     }
     Ok(entries)
 }
 
-fn describe_browser(browser: &IWebBrowser2) -> Result<ShellEntry, ExplorerError> {
-    // SAFETY: `browser` is a valid interface pointer.
-    let handle = unsafe { browser.HWND() }
-        .map_err(|error| ExplorerError::com("IWebBrowser2::HWND", error.code().0))?
-        .0;
+/// Enumerates all shell browsers without a previous-pass cache.
+pub(crate) fn shell_entries() -> Result<Vec<ShellEntry>, ExplorerError> {
+    shell_entries_reusing(None)
+}
+
+fn describe_browser(
+    browser: &IWebBrowser2,
+    handle: isize,
+    reusable: Option<&ShellEntry>,
+) -> Result<ShellEntry, ExplorerError> {
     let name = unsafe { browser.LocationName() }
         .map(|name| name.display().to_string())
         .unwrap_or_default();
@@ -127,7 +154,16 @@ fn describe_browser(browser: &IWebBrowser2) -> Result<ShellEntry, ExplorerError>
     let url = unsafe { browser.LocationURL() }
         .map(|url| url.display().to_string())
         .unwrap_or_default();
-    let location = location_from_file_url(&url).or_else(|| canonical_location(browser));
+    let location = location_from_file_url(&url).or_else(|| {
+        if url.is_empty() {
+            reusable
+                .filter(|entry| entry.name == name)
+                .and_then(|entry| entry.location.clone())
+                .or_else(|| canonical_location(browser))
+        } else {
+            canonical_location(browser)
+        }
+    });
     Ok(ShellEntry {
         handle,
         name,
