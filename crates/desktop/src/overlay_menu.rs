@@ -26,6 +26,7 @@ const LABEL_CHAR_WIDTH_DIP: f32 = 7.2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayMenuAction {
     RenameAlias,
+    ResetAlias,
     SetColor(Option<TabColor>),
     CopyPath,
     NewTab,
@@ -107,13 +108,21 @@ pub(crate) fn color_label(color: TabColor) -> &'static str {
 }
 
 /// Entries of the context menu opened on a tab.
-pub(crate) fn tab_menu_entries(current_color: Option<TabColor>) -> Vec<MenuEntry> {
-    vec![
-        MenuEntry::action("Rename alias...", OverlayMenuAction::RenameAlias),
-        MenuEntry::submenu("Color", current_color),
-        MenuEntry::separator(),
-        MenuEntry::action("Copy path", OverlayMenuAction::CopyPath),
-    ]
+pub(crate) fn tab_menu_entries(current_color: Option<TabColor>, has_alias: bool) -> Vec<MenuEntry> {
+    let mut entries = vec![MenuEntry::action(
+        "Rename alias...",
+        OverlayMenuAction::RenameAlias,
+    )];
+    if has_alias {
+        entries.push(MenuEntry::action(
+            "Reset alias",
+            OverlayMenuAction::ResetAlias,
+        ));
+    }
+    entries.push(MenuEntry::submenu("Color", current_color));
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::action("Copy path", OverlayMenuAction::CopyPath));
+    entries
 }
 
 /// Entries of the context menu opened on empty strip / plus / chevrons.
@@ -335,20 +344,32 @@ mod tests {
 
     #[test]
     fn tab_menu_has_expected_items_and_general_menu_has_new_tab() {
-        let tab = tab_menu_entries(Some(TabColor::Red));
+        let tab = tab_menu_entries(Some(TabColor::Red), true);
         let labels: Vec<&str> = tab.iter().map(|entry| entry.label).collect();
-        assert_eq!(labels, vec!["Rename alias...", "Color", "", "Copy path"]);
+        assert_eq!(
+            labels,
+            vec!["Rename alias...", "Reset alias", "Color", "", "Copy path"]
+        );
         assert_eq!(
             tab[0].kind,
             MenuEntryKind::Action(OverlayMenuAction::RenameAlias)
         );
-        assert_eq!(tab[1].kind, MenuEntryKind::Submenu);
-        assert_eq!(tab[1].swatch, Some(TabColor::Red));
-        assert_eq!(tab[2].kind, MenuEntryKind::Separator);
         assert_eq!(
-            tab[3].kind,
+            tab[1].kind,
+            MenuEntryKind::Action(OverlayMenuAction::ResetAlias)
+        );
+        assert_eq!(tab[2].kind, MenuEntryKind::Submenu);
+        assert_eq!(tab[2].swatch, Some(TabColor::Red));
+        assert_eq!(tab[3].kind, MenuEntryKind::Separator);
+        assert_eq!(
+            tab[4].kind,
             MenuEntryKind::Action(OverlayMenuAction::CopyPath)
         );
+
+        // The reset action is only offered when the tab actually has an alias.
+        let no_alias = tab_menu_entries(None, false);
+        let labels: Vec<&str> = no_alias.iter().map(|entry| entry.label).collect();
+        assert_eq!(labels, vec!["Rename alias...", "Color", "", "Copy path"]);
 
         let general = general_menu_entries();
         assert_eq!(general.len(), 1);
@@ -396,13 +417,13 @@ mod tests {
 
     #[test]
     fn layout_rows_cover_items_and_separators_and_scale_with_dpi() {
-        let entries = tab_menu_entries(Some(TabColor::Blue));
+        let entries = tab_menu_entries(Some(TabColor::Blue), true);
         let layout = MenuLayout::build(&entries, 1.0, MAIN_MIN_WIDTH_DIP);
         assert_eq!(layout.rows.len(), entries.len());
         assert!(layout.width >= MAIN_MIN_WIDTH_DIP as i32);
         assert_eq!(layout.rows[0].y, CARD_PADDING_DIP as i32);
-        assert!(layout.rows[2].separator);
-        assert!(layout.rows[2].h < layout.rows[3].h);
+        assert!(layout.rows[3].separator);
+        assert!(layout.rows[3].h < layout.rows[4].h);
         assert_eq!(
             layout.height,
             layout.rows.last().expect("last row").y
@@ -417,7 +438,7 @@ mod tests {
 
     #[test]
     fn hit_testing_finds_items_skips_separator_and_outside() {
-        let entries = tab_menu_entries(None);
+        let entries = tab_menu_entries(None, false);
         let layout = MenuLayout::build(&entries, 1.0, MAIN_MIN_WIDTH_DIP);
         let row = layout.rows[1];
         assert_eq!(layout.item_at(row.x + 5, row.y + 5), Some(1));
@@ -434,7 +455,7 @@ mod tests {
 
     #[test]
     fn main_menu_position_clamps_to_work_area_and_multi_monitor_origin() {
-        let entries = tab_menu_entries(None);
+        let entries = tab_menu_entries(None, false);
         let layout = MenuLayout::build(&entries, 1.0, MAIN_MIN_WIDTH_DIP);
         let work = rect(0, 0, 1920, 1040);
         assert_eq!(

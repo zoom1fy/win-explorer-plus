@@ -2822,9 +2822,10 @@ impl OverlayApp {
         }
         publish_overlay_hover(&self.hover, overlay_hwnd_raw, None);
         let current_color = entry.as_ref().and_then(|tab| tab.color);
+        let has_alias = entry.as_ref().is_some_and(|tab| tab.alias.is_some());
         let (entries, submenu_entries) = match menu_target {
             ContextMenuTarget::Tab { .. } => (
-                tab_menu_entries(current_color),
+                tab_menu_entries(current_color, has_alias),
                 color_menu_entries(current_color),
             ),
             ContextMenuTarget::General => (general_menu_entries(), Vec::new()),
@@ -3009,6 +3010,12 @@ impl OverlayApp {
                     self.start_alias_edit(win::hwnd(overlay_hwnd_raw), index);
                 }
             }
+            OverlayMenuAction::ResetAlias => {
+                let Some(tab) = entry.as_ref() else {
+                    return;
+                };
+                self.apply_tab_alias(overlay_hwnd_raw, tab, None);
+            }
             OverlayMenuAction::SetColor(color) => {
                 let Some(tab) = entry.as_ref() else {
                     return;
@@ -3031,6 +3038,26 @@ impl OverlayApp {
             }
             OverlayMenuAction::NewTab => self.open_tab(overlay_hwnd_raw, target_raw),
         }
+    }
+
+    fn apply_tab_alias(&mut self, overlay_hwnd_raw: isize, tab: &TabEntry, alias: Option<String>) {
+        let updated = set_tab_alias(
+            &self.tab_index,
+            tab.window,
+            tab.tab_index,
+            &tab.location,
+            alias,
+        );
+        if updated {
+            persist_aliases(&self.paths, &self.tab_index);
+        } else {
+            tracing::warn!(
+                window = %tab.window,
+                index = tab.tab_index,
+                "tab overlay: alias change target tab no longer exists"
+            );
+        }
+        self.invalidate_overlay_hwnd(overlay_hwnd_raw);
     }
 
     fn apply_tab_color(

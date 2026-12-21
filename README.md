@@ -42,9 +42,10 @@ UI Automation APIs, then restores them on demand.
 - **Tab strip overlay** — draws aliases, colors and native folder icons over the
   native Explorer tab strip without modifying Explorer. Tabs adapt to the window
   width and switch to a compact scrollable layout when there are many of them.
-  Right-click a tab for the Win11-style context menu (Rename alias..., Color,
-  Copy path); right-click elsewhere on the strip for New tab. Double-click a tab
-  to rename its alias inline (`Enter` saves, `Esc` cancels).
+  Right-click a tab for the Win11-style context menu (Rename alias..., Reset
+  alias when set, Color, Copy path); right-click elsewhere on the strip for New
+  tab. Double-click a tab to rename its alias inline (`Enter` saves, empty alias
+  or Reset alias restores the folder name, `Esc` cancels).
 - **Hover tooltip** — shows the full alias or truncated tab title after hovering
   over a tab.
 - **Custom UI** — palette, settings window and confirmation dialogs are native
