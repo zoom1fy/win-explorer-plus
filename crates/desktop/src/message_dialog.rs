@@ -335,7 +335,6 @@ struct Formats {
     message: IDWriteTextFormat,
     button: IDWriteTextFormat,
     badge: IDWriteTextFormat,
-    hint: IDWriteTextFormat,
     icon: IDWriteTextFormat,
 }
 
@@ -347,7 +346,6 @@ struct Brushes {
 struct Theme {
     text: D2D1_COLOR_F,
     secondary: D2D1_COLOR_F,
-    hint: D2D1_COLOR_F,
     border: D2D1_COLOR_F,
     accent: D2D1_COLOR_F,
     accent_hover: D2D1_COLOR_F,
@@ -367,7 +365,6 @@ impl Theme {
             Self {
                 text: rgba(1.0, 1.0, 1.0, 0.97),
                 secondary: rgba(1.0, 1.0, 1.0, 0.66),
-                hint: rgba(1.0, 1.0, 1.0, 0.50),
                 border: rgba(1.0, 1.0, 1.0, 0.11),
                 accent: accent_rgb,
                 accent_hover: mix(accent_rgb, rgba(1.0, 1.0, 1.0, 1.0), 0.12),
@@ -382,7 +379,6 @@ impl Theme {
             Self {
                 text: rgba(0.09, 0.09, 0.09, 0.95),
                 secondary: rgba(0.20, 0.20, 0.20, 0.72),
-                hint: rgba(0.22, 0.22, 0.22, 0.58),
                 border: rgba(0.0, 0.0, 0.0, 0.10),
                 accent: accent_rgb,
                 accent_hover: mix(accent_rgb, rgba(0.0, 0.0, 0.0, 1.0), 0.10),
@@ -746,31 +742,6 @@ impl DialogState {
             &brushes.text,
         );
 
-        // Footer hint.
-        set_brush_color(&brushes.text, theme.hint);
-        let hint = if self.layout.secondary.is_some() {
-            "Tab switch   Enter confirm   Esc cancel"
-        } else {
-            "Enter / Esc close"
-        };
-        let hint_right = self
-            .layout
-            .secondary
-            .map(|rect| rect.x - 12.0)
-            .unwrap_or(WIDTH - PADDING - BUTTON_WIDTH - 12.0);
-        draw_text(
-            target,
-            hint,
-            &formats.hint,
-            &D2D_RECT_F {
-                left: PADDING * scale,
-                top: self.layout.primary.y * scale,
-                right: hint_right * scale,
-                bottom: (self.layout.primary.y + BUTTON_HEIGHT) * scale,
-            },
-            &brushes.text,
-        );
-
         // Buttons.
         let primary = scaled_rect(self.layout.primary, scale);
         let primary_hovered = self.hover == Some(Hit::Primary) || self.focus == Focus::Primary;
@@ -1034,17 +1005,6 @@ fn create_formats(factory: &IDWriteFactory, scale: f32) -> anyhow::Result<Format
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
-            false,
-        )?,
-        hint: create_format(
-            factory,
-            "Segoe UI Variable Text",
-            "Segoe UI",
-            11.0 * scale,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
             false,
         )?,
         icon: create_format(
