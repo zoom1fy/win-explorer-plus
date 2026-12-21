@@ -313,6 +313,7 @@ pub(crate) struct Palette {
     edit: Option<EditState>,
     open: bool,
     active: bool,
+    activating: bool,
     selected: usize,
     scroll: usize,
     caret_visible: bool,
@@ -396,6 +397,7 @@ impl Palette {
             edit: None,
             open: false,
             active: false,
+            activating: false,
             selected: 0,
             scroll: 0,
             caret_visible: true,
@@ -428,6 +430,12 @@ impl Palette {
         let was_active = self.active;
         self.active = false;
         was_active
+    }
+
+    /// True while `open` is bringing the window to the foreground; transient
+    /// `WM_ACTIVATE` deactivations during that window are ignored.
+    pub fn is_activating(&self) -> bool {
+        self.activating
     }
 
     pub fn selected_item(&self) -> Option<&PaletteItem> {
@@ -613,6 +621,7 @@ impl Palette {
         apply_dwm_attributes(self.hwnd, self.dark);
 
         // SAFETY: all handles are valid; the window is repositioned, shown and activated.
+        self.activating = true;
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -630,6 +639,7 @@ impl Palette {
             self.caret_timer = SetTimer(Some(self.hwnd), TIMER_CARET, CARET_BLINK_MS, None) != 0;
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        self.activating = false;
     }
 
     /// Hides the palette without destroying it.
@@ -1405,7 +1415,9 @@ pub(crate) unsafe extern "system" fn palette_wnd_proc(
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 // Hide only when the palette actually had focus before: showing an
                 // inactive palette may deliver WA_INACTIVE before/without activation.
-                if app.palette_deactivate() {
+                // Transient deactivations while we bring the palette to the
+                // foreground inside `open` must not hide it again.
+                if !app.palette_is_activating() && app.palette_deactivate() {
                     app.hide_palette();
                 }
             } else {

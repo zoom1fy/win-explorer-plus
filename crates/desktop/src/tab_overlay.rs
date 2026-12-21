@@ -3439,6 +3439,11 @@ impl OverlayApp {
             Hit::Plus => self.open_tab(overlay_hwnd_raw, target_raw),
             Hit::Scroll(direction) => self.scroll_overlay(overlay_hwnd_raw, direction),
             Hit::Empty => {
+                // Clicking the empty tab-strip area behaves like the native
+                // caption: activate Explorer first so its modal move loop gets
+                // live mouse updates even while another window (for example
+                // our own palette) currently owns the foreground.
+                restore_target_focus(target_raw);
                 let mut cursor = POINT::default();
                 // SAFETY: valid out pointer.
                 if unsafe { GetCursorPos(&mut cursor) }.is_err() {
@@ -3523,9 +3528,9 @@ impl OverlayApp {
             self.close_menu(false);
             return;
         }
-        let Some((hit, target)) = self
+        let Some((hit, target, target_raw)) = self
             .overlay_by_hwnd(win::raw(hwnd))
-            .map(|overlay| (overlay.hit_test(x, y), overlay.target))
+            .map(|overlay| (overlay.hit_test(x, y), overlay.target, overlay.target_raw))
         else {
             return;
         };
@@ -3535,6 +3540,7 @@ impl OverlayApp {
                 close: false,
             } => self.start_alias_edit(hwnd, index),
             Hit::Empty => {
+                restore_target_focus(target_raw);
                 // SAFETY: queries/toggles the live Explorer window asynchronously.
                 let zoomed = unsafe { IsZoomed(target).as_bool() };
                 let command = if zoomed { SC_RESTORE } else { SC_MAXIMIZE };

@@ -1097,6 +1097,12 @@ impl App {
         }
     }
 
+    pub(crate) fn palette_is_activating(&self) -> bool {
+        self.palette
+            .as_ref()
+            .is_some_and(|palette| palette.is_activating())
+    }
+
     /// Returns `true` when the palette had focus and just lost it.
     pub(crate) fn palette_deactivate(&mut self) -> bool {
         self.palette
