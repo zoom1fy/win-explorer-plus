@@ -62,7 +62,7 @@ use crate::tab_colors::color_rgb;
 use crate::tab_index::{PaletteCommand, PaletteData, PaletteItem, TabEntry, filter_items};
 use crate::win;
 use uuid::Uuid;
-use wxp_core::{Location, WindowHandle};
+use wxp_core::{Location, MAX_ALIAS_CHARS, MAX_LABEL_CHARS, WindowHandle};
 
 pub(crate) const PALETTE_CLASS: &str = "WxpPaletteWindow";
 pub(crate) const PALETTE_TITLE: &str = "WinExplorer+ Palette";
@@ -714,7 +714,13 @@ impl Palette {
         if !self.open {
             return false;
         }
-        self.query.push(ch);
+        let limit = self.edit.as_ref().map(|edit| match &edit.mode {
+            EditMode::Alias { .. } => MAX_ALIAS_CHARS,
+            EditMode::PresetRename { .. } => MAX_LABEL_CHARS,
+        });
+        if !append_query_char(&mut self.query, ch, limit) {
+            return false;
+        }
         if self.edit.is_some() {
             self.invalidate();
         } else {
@@ -1103,17 +1109,29 @@ impl Palette {
                     PaletteItem::Tab(tab) => {
                         let left = 28.0 * scale;
                         let right = width - pad - 29.0 * scale;
+                        let location_text = display_location(&tab.location);
+                        let combined;
+                        let secondary: &str = if tab.alias.is_some() {
+                            match location_text.as_deref() {
+                                Some(location) => {
+                                    combined = format!("{}  ·  {}", tab.title, location);
+                                    &combined
+                                }
+                                None => tab.title.as_str(),
+                            }
+                        } else {
+                            location_text.as_deref().unwrap_or("")
+                        };
+                        let title_top = if secondary.is_empty() {
+                            top + ((row_h - 20.0 * scale) / 2.0).max(0.0)
+                        } else {
+                            top + 3.0 * scale
+                        };
                         let title_rect = D2D_RECT_F {
                             left,
-                            top: top + 3.0 * scale,
+                            top: title_top,
                             right,
-                            bottom: top + 23.0 * scale,
-                        };
-                        let path_rect = D2D_RECT_F {
-                            left,
-                            top: top + 22.0 * scale,
-                            right,
-                            bottom: top + row_h - 3.0 * scale,
+                            bottom: title_top + 20.0 * scale,
                         };
                         draw_text(
                             target,
@@ -1122,21 +1140,21 @@ impl Palette {
                             &title_rect,
                             text_brush,
                         );
-                        let location_text = tab.location.as_navigate_arg();
-                        let combined;
-                        let secondary: &str = if tab.alias.is_some() {
-                            combined = format!("{}  ·  {}", tab.title, location_text);
-                            &combined
-                        } else {
-                            location_text.as_ref()
-                        };
-                        draw_text(
-                            target,
-                            secondary,
-                            &formats.path,
-                            &path_rect,
-                            secondary_brush,
-                        );
+                        if !secondary.is_empty() {
+                            let path_rect = D2D_RECT_F {
+                                left,
+                                top: top + 22.0 * scale,
+                                right,
+                                bottom: top + row_h - 3.0 * scale,
+                            };
+                            draw_text(
+                                target,
+                                secondary,
+                                &formats.path,
+                                &path_rect,
+                                secondary_brush,
+                            );
+                        }
                         if let Some(color) = tab.color {
                             let (red, green, blue) = color_rgb(color);
                             let swatch_color = D2D1_COLOR_F {
@@ -1654,4 +1672,76 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 
 fn gray(value: f32) -> D2D1_COLOR_F {
     rgb(value, value, value)
+}
+
+/// Human-readable location for the palette's secondary line. Shell namespace
+/// GUIDs (`shell:::{...}`) are intentionally omitted; the localized tab title
+/// already describes them better than the raw CLSID.
+fn display_location(location: &Location) -> Option<String> {
+    match location {
+        Location::Path(path) => Some(path.to_string_lossy().into_owned()),
+        Location::ShellItem(_) => None,
+        Location::Raw(raw) => {
+            let bytes = raw.as_bytes();
+            if bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"shell:") {
+                let rest = raw[6..].trim();
+                if rest.is_empty() || rest.starts_with("::{") {
+                    None
+                } else {
+                    Some(rest.to_owned())
+                }
+            } else if raw.starts_with("::{") {
+                None
+            } else {
+                Some(raw.clone())
+            }
+        }
+    }
+}
+
+/// Appends `ch` to `query`, enforcing a character limit when editing labels.
+fn append_query_char(query: &mut String, ch: char, limit: Option<usize>) -> bool {
+    if limit.is_some_and(|max| query.chars().count() >= max) {
+        return false;
+    }
+    query.push(ch);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_query_is_capped_at_alias_or_preset_limit_but_search_is_not() {
+        let mut alias = "я".repeat(MAX_ALIAS_CHARS - 1);
+        assert!(append_query_char(&mut alias, 'x', Some(MAX_ALIAS_CHARS)));
+        assert_eq!(alias.chars().count(), MAX_ALIAS_CHARS);
+        assert!(!append_query_char(&mut alias, 'y', Some(MAX_ALIAS_CHARS)));
+        assert_eq!(alias.chars().count(), MAX_ALIAS_CHARS);
+
+        let mut preset = "p".repeat(MAX_LABEL_CHARS);
+        assert!(!append_query_char(&mut preset, 'q', Some(MAX_LABEL_CHARS)));
+
+        let mut search = "a".repeat(MAX_LABEL_CHARS);
+        assert!(append_query_char(&mut search, 'b', None));
+        assert_eq!(search.chars().count(), MAX_LABEL_CHARS + 1);
+    }
+
+    #[test]
+    fn shell_namespace_locations_do_not_show_raw_clsids() {
+        let home = Location::parse("shell:::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}")
+            .expect("home moniker");
+        assert_eq!(display_location(&home), None);
+
+        let this_pc =
+            Location::parse("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").expect("namespace guid");
+        assert_eq!(display_location(&this_pc), None);
+
+        let downloads = Location::parse("shell:Downloads").expect("moniker");
+        assert_eq!(display_location(&downloads).as_deref(), Some("Downloads"));
+
+        let path = Location::parse(r"C:\Windows").expect("path");
+        assert_eq!(display_location(&path).as_deref(), Some(r"C:\Windows"));
+    }
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::session::validate_label;
+use super::session::{MAX_ALIAS_CHARS, validate_label};
 use super::{DomainError, Location, TabSnapshot, WindowHandle};
 
 /// Version of the persisted `aliases.json` format (v2 adds optional colors and
@@ -50,7 +50,7 @@ impl TabColor {
 
 /// Trims and validates a user-visible tab alias.
 pub fn validate_alias(value: &str) -> Result<String, DomainError> {
-    validate_label(value, DomainError::InvalidAlias)
+    validate_label(value, DomainError::InvalidAlias, MAX_ALIAS_CHARS)
 }
 
 /// Persisted label (alias and/or color) of one live Explorer tab, keyed by its
@@ -209,6 +209,9 @@ mod tests {
         assert_eq!(validate_alias("  Work  ").expect("alias"), "Work");
         assert!(validate_alias("   ").is_err());
         assert!(validate_alias("line\nbreak").is_err());
+        assert!(validate_alias(&"x".repeat(MAX_ALIAS_CHARS)).is_ok());
+        assert!(validate_alias(&"x".repeat(MAX_ALIAS_CHARS + 1)).is_err());
+        assert!(validate_alias(&"я".repeat(MAX_ALIAS_CHARS + 1)).is_err());
 
         let handle = WindowHandle::new(0x10).expect("handle");
         let record = TabAliasRecord::new(

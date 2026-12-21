@@ -84,7 +84,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 use wxp_core::{
-    DomainError, Explorer, Location, MAX_LABEL_CHARS, PixelRect, TabColor, TabSlot, WindowHandle,
+    DomainError, Explorer, Location, MAX_ALIAS_CHARS, PixelRect, TabColor, TabSlot, WindowHandle,
     validate_alias,
 };
 use wxp_explorer::ExplorerClient;
@@ -253,7 +253,7 @@ fn editor_rect(placed: PixelRect, tab: FloatRect, scale: f32) -> PixelRect {
 }
 
 /// Inline alias editing buffer. Input is appended at the end and capped at
-/// `MAX_LABEL_CHARS`; control characters are rejected as they are typed.
+/// `MAX_ALIAS_CHARS`; control characters are rejected as they are typed.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct AliasEditBuffer {
     text: String,
@@ -271,7 +271,7 @@ impl AliasEditBuffer {
     }
 
     fn push_char(&mut self, ch: char) -> bool {
-        if ch.is_control() || self.text.chars().count() >= MAX_LABEL_CHARS {
+        if ch.is_control() || self.text.chars().count() >= MAX_ALIAS_CHARS {
             return false;
         }
         self.text.push(ch);
@@ -4944,12 +4944,12 @@ mod tests {
             Some("Пр".to_owned())
         );
 
-        let overlong = "x".repeat(MAX_LABEL_CHARS + 1);
+        let overlong = "x".repeat(MAX_ALIAS_CHARS + 1);
         assert!(AliasEditBuffer::new(overlong).commit().is_err());
         assert!(AliasEditBuffer::new("bad\nlabel").commit().is_err());
 
         let mut capped = AliasEditBuffer::new("");
-        for _ in 0..MAX_LABEL_CHARS {
+        for _ in 0..MAX_ALIAS_CHARS {
             assert!(capped.push_char('a'));
         }
         assert!(!capped.push_char('b'));
@@ -4958,7 +4958,7 @@ mod tests {
                 .commit()
                 .expect("max length")
                 .map(|value| value.chars().count()),
-            Some(MAX_LABEL_CHARS)
+            Some(MAX_ALIAS_CHARS)
         );
     }
 

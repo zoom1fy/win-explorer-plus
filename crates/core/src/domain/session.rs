@@ -8,8 +8,10 @@ pub type UnixSeconds = i64;
 /// Version of the persisted session/preset format.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Maximum length of a user-visible label (preset name or tab alias).
+/// Maximum length of a preset name.
 pub const MAX_LABEL_CHARS: usize = 120;
+/// Maximum length of a tab alias shown in the overlay and palette.
+pub const MAX_ALIAS_CHARS: usize = 20;
 
 /// One tab captured from Explorer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +40,11 @@ impl TabSnapshot {
     pub fn set_alias(&mut self, alias: Option<&str>) -> Result<(), DomainError> {
         self.alias = match alias {
             None => None,
-            Some(value) => Some(validate_label(value, DomainError::InvalidAlias)?),
+            Some(value) => Some(validate_label(
+                value,
+                DomainError::InvalidAlias,
+                MAX_ALIAS_CHARS,
+            )?),
         };
         Ok(())
     }
@@ -96,7 +102,7 @@ impl WindowSnapshot {
         }
         for tab in &self.tabs {
             if let Some(alias) = &tab.alias {
-                validate_label(alias, DomainError::InvalidAlias)?;
+                validate_label(alias, DomainError::InvalidAlias, MAX_ALIAS_CHARS)?;
             }
         }
         Ok(())
@@ -186,13 +192,19 @@ fn default_schema() -> u32 {
 pub(crate) fn validate_label(
     value: &str,
     error: fn(&'static str) -> DomainError,
+    max_chars: usize,
 ) -> Result<String, DomainError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(error("must not be empty"));
     }
-    if trimmed.chars().count() > MAX_LABEL_CHARS {
-        return Err(error("must be at most 120 characters"));
+    if trimmed.chars().count() > max_chars {
+        let message = match max_chars {
+            MAX_ALIAS_CHARS => "must be at most 20 characters",
+            MAX_LABEL_CHARS => "must be at most 120 characters",
+            _ => "is too long",
+        };
+        return Err(error(message));
     }
     if trimmed.chars().any(char::is_control) {
         return Err(error("must not contain control characters"));
@@ -228,6 +240,10 @@ mod tests {
         assert!(item.set_alias(Some("   ")).is_err());
         assert!(item.set_alias(Some("Проект")).is_ok());
         assert_eq!(item.alias.as_deref(), Some("Проект"));
+        assert!(
+            item.set_alias(Some(&"x".repeat(MAX_ALIAS_CHARS + 1)))
+                .is_err()
+        );
         assert!(item.set_alias(None).is_ok());
         assert_eq!(item.alias, None);
     }

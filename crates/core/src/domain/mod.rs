@@ -18,6 +18,6 @@ pub use ids::{TabSlot, WindowHandle};
 pub use location::{Location, LocationKind};
 pub use preset::{Preset, PresetMeta};
 pub use session::{
-    MAX_LABEL_CHARS, ObservedTab, SCHEMA_VERSION, SessionSnapshot, SessionSource, TabSnapshot,
-    UnixSeconds, WindowInfo, WindowSnapshot,
+    MAX_ALIAS_CHARS, MAX_LABEL_CHARS, ObservedTab, SCHEMA_VERSION, SessionSnapshot, SessionSource,
+    TabSnapshot, UnixSeconds, WindowInfo, WindowSnapshot,
 };
