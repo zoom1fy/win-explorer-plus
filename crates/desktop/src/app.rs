@@ -1574,6 +1574,7 @@ impl App {
             SettingsAction::Cancel => self.close_settings_window(),
             SettingsAction::OpenDataFolder => self.open_data_folder(),
             SettingsAction::CopyDataPath => self.copy_data_path(),
+            SettingsAction::OpenRepository => self.open_repository(),
             SettingsAction::None => {}
         }
     }
@@ -1591,6 +1592,7 @@ impl App {
             SettingsKeyAction::Cancel => self.close_settings_window(),
             SettingsKeyAction::OpenDataFolder => self.open_data_folder(),
             SettingsKeyAction::CopyDataPath => self.copy_data_path(),
+            SettingsKeyAction::OpenRepository => self.open_repository(),
             SettingsKeyAction::None => {}
         }
     }
@@ -1614,6 +1616,12 @@ impl App {
             Err(error) => {
                 self.show_error_dialog(&format!("Cannot copy the data folder path: {error}"))
             }
+        }
+    }
+
+    fn open_repository(&mut self) {
+        if let Err(error) = win::open_url(crate::settings_window::REPOSITORY_URL) {
+            self.show_error_dialog(&format!("Cannot open the repository: {error}"));
         }
     }
 

@@ -32,7 +32,15 @@ pub fn focus(window: HWND) -> bool {
 
 /// Opens `path` with the shell's default handler (File Explorer for folders).
 pub fn open_path(path: &Path) -> anyhow::Result<()> {
-    let target = wide_os(path);
+    shell_open(&wide_os(path))
+}
+
+/// Opens `url` in the user's default browser.
+pub fn open_url(url: &str) -> anyhow::Result<()> {
+    shell_open(&wide(url))
+}
+
+fn shell_open(target: &[u16]) -> anyhow::Result<()> {
     let operation = wide("open");
     // SAFETY: both wide strings are NUL-terminated and outlive the synchronous
     // call; ShellExecuteW does not retain the pointers.

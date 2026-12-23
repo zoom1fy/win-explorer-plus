@@ -3,7 +3,8 @@
 //! The window is a borderless DWM-rounded popup painted with Direct2D and
 //! DirectWrite, matching the palette and tab overlay: three toggle cards
 //! (autostart, restore prompt, autosave), a data-folder card with Open folder /
-//! Copy path buttons, and Save / Cancel buttons. Keyboard focus
+//! Copy path buttons, and Save / Cancel buttons. The header info button toggles
+//! an About view with version, license and repository details. Keyboard focus
 //! (Tab / Shift+Tab, Space, Enter, Esc) and mouse
 //! interaction are handled directly; there are no native child controls.
 
@@ -64,6 +65,7 @@ use crate::win;
 
 pub const SETTINGS_CLASS: &str = "WxpSettingsWindow";
 pub const SETTINGS_TITLE: &str = "WinExplorer+ Settings";
+pub(crate) const REPOSITORY_URL: &str = "https://github.com/zoom1fy/win-explorer-plus";
 
 const WIDTH: f32 = 540.0;
 const HEIGHT: f32 = 630.0;
@@ -84,14 +86,29 @@ const DATA_BUTTON_H: f32 = 30.0;
 const BUTTON_W: f32 = 96.0;
 const BUTTON_H: f32 = 36.0;
 const BUTTON_Y: f32 = 570.0;
+const INFO_RECT: RectF = RectF {
+    x: 448.0,
+    y: 18.0,
+    w: 32.0,
+    h: 32.0,
+};
 const CLOSE_RECT: RectF = RectF {
     x: 488.0,
     y: 18.0,
     w: 32.0,
     h: 32.0,
 };
+const ABOUT_CARD_Y: f32 = 102.0;
+const ABOUT_CARD_H: f32 = 92.0;
+const REPO_SECTION_Y: f32 = 208.0;
+const REPO_CARD_Y: f32 = 232.0;
+const REPO_CARD_H: f32 = 72.0;
+const REPO_BUTTON_W: f32 = 158.0;
+const REPO_BUTTON_H: f32 = 32.0;
+const BACK_W: f32 = 142.0;
 
 const GLYPH_CLOSE: char = '\u{E8BB}';
+const GLYPH_INFO: char = '\u{E946}';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
@@ -102,11 +119,14 @@ enum Focus {
     DataCopy,
     Save,
     Cancel,
+    Info,
+    Repo,
+    Back,
 }
 
 impl Focus {
-    fn next(self, backwards: bool) -> Self {
-        const ORDER: [Focus; 7] = [
+    fn next(self, backwards: bool, about: bool) -> Self {
+        const SETTINGS: [Focus; 8] = [
             Focus::Autostart,
             Focus::PromptRestore,
             Focus::Autosave,
@@ -114,10 +134,13 @@ impl Focus {
             Focus::DataCopy,
             Focus::Save,
             Focus::Cancel,
+            Focus::Info,
         ];
-        let index = ORDER.iter().position(|item| *item == self).unwrap_or(0);
-        let step = if backwards { ORDER.len() - 1 } else { 1 };
-        ORDER[(index + step) % ORDER.len()]
+        const ABOUT: [Focus; 3] = [Focus::Info, Focus::Repo, Focus::Back];
+        let order: &[Focus] = if about { &ABOUT } else { &SETTINGS };
+        let index = order.iter().position(|item| *item == self).unwrap_or(0);
+        let step = if backwards { order.len() - 1 } else { 1 };
+        order[(index + step) % order.len()]
     }
 }
 
@@ -131,6 +154,9 @@ enum Hit {
     Save,
     Cancel,
     Close,
+    Info,
+    Repo,
+    Back,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +179,7 @@ pub(crate) enum SettingsAction {
     Cancel,
     OpenDataFolder,
     CopyDataPath,
+    OpenRepository,
 }
 
 pub(crate) enum SettingsKeyAction {
@@ -161,11 +188,11 @@ pub(crate) enum SettingsKeyAction {
     Cancel,
     OpenDataFolder,
     CopyDataPath,
+    OpenRepository,
 }
 
 struct Formats {
     title: IDWriteTextFormat,
-    subtitle: IDWriteTextFormat,
     section: IDWriteTextFormat,
     card_title: IDWriteTextFormat,
     card_desc: IDWriteTextFormat,
@@ -173,6 +200,7 @@ struct Formats {
     button: IDWriteTextFormat,
     badge: IDWriteTextFormat,
     icon: IDWriteTextFormat,
+    info_icon: IDWriteTextFormat,
 }
 
 struct Brushes {
@@ -265,6 +293,7 @@ pub struct SettingsWindow {
     scale: f32,
     tracking_mouse: bool,
     data_path: String,
+    show_about: bool,
 }
 
 impl SettingsWindow {
@@ -363,6 +392,7 @@ impl SettingsWindow {
             scale,
             tracking_mouse: false,
             data_path: app.paths.root().display().to_string(),
+            show_about: false,
         })
     }
 
@@ -583,7 +613,7 @@ impl SettingsWindow {
             );
         }
 
-        // Title and subtitle.
+        // Title.
         set_brush_color(&brushes.text, theme.text);
         draw_text(
             target,
@@ -591,30 +621,48 @@ impl SettingsWindow {
             &formats.title,
             &D2D_RECT_F {
                 left: 72.0 * scale,
-                top: 16.0 * scale,
-                right: width - 64.0 * scale,
-                bottom: 46.0 * scale,
-            },
-            &brushes.text,
-        );
-        set_brush_color(&brushes.text, theme.secondary);
-        draw_text(
-            target,
-            &format!(
-                "WinExplorer+ v{} \u{00B7} File Explorer companion",
-                env!("CARGO_PKG_VERSION")
-            ),
-            &formats.subtitle,
-            &D2D_RECT_F {
-                left: 72.0 * scale,
-                top: 44.0 * scale,
-                right: width - 64.0 * scale,
-                bottom: 66.0 * scale,
+                top: 20.0 * scale,
+                right: width - 116.0 * scale,
+                bottom: 56.0 * scale,
             },
             &brushes.text,
         );
 
-        // Close button.
+        // Header buttons: info (About) and close.
+        let info = scaled_rect(INFO_RECT, scale);
+        if self.show_about || self.hover == Some(Hit::Info) {
+            fill_round(
+                target,
+                &brushes.shape,
+                info,
+                7.0 * scale,
+                if self.show_about {
+                    theme.card_hover
+                } else {
+                    theme.card
+                },
+                1.0,
+            );
+        }
+        if self.focus == Focus::Info {
+            stroke_round(target, &brushes.shape, info, 7.0 * scale, theme.accent, 1.5);
+        }
+        set_brush_color(
+            &brushes.text,
+            if self.show_about || self.hover == Some(Hit::Info) {
+                theme.text
+            } else {
+                theme.secondary
+            },
+        );
+        draw_glyph(
+            target,
+            GLYPH_INFO,
+            &formats.info_icon,
+            &rect_from(info),
+            &brushes.text,
+        );
+
         let close = scaled_rect(CLOSE_RECT, scale);
         if self.hover == Some(Hit::Close) {
             fill_round(
@@ -634,6 +682,11 @@ impl SettingsWindow {
             &rect_from(close),
             &brushes.text,
         );
+
+        if self.show_about {
+            self.draw_about(target, formats, brushes, theme);
+            return Ok(());
+        }
 
         // Section labels and cards.
         self.draw_section(target, formats, brushes, theme, "Startup", 82.0 * scale);
@@ -814,6 +867,156 @@ impl SettingsWindow {
         Ok(())
     }
 
+    fn draw_about(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        formats: &Formats,
+        brushes: &Brushes,
+        theme: &Theme,
+    ) {
+        let scale = self.scale;
+        let card_radius = 10.0 * scale;
+
+        self.draw_section(target, formats, brushes, theme, "About", 82.0 * scale);
+        let about = RectF {
+            x: CARD_X * scale,
+            y: ABOUT_CARD_Y * scale,
+            w: CARD_W * scale,
+            h: ABOUT_CARD_H * scale,
+        };
+        fill_round(target, &brushes.shape, about, card_radius, theme.card, 1.0);
+        stroke_round(
+            target,
+            &brushes.shape,
+            about,
+            card_radius,
+            theme.border,
+            1.0,
+        );
+
+        let left = (CARD_X + 16.0) * scale;
+        let right = (CARD_X + CARD_W - 16.0) * scale;
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            "WinExplorer+",
+            &formats.card_title,
+            &D2D_RECT_F {
+                left,
+                top: (ABOUT_CARD_Y + 20.0) * scale,
+                right,
+                bottom: (ABOUT_CARD_Y + 42.0) * scale,
+            },
+            &brushes.text,
+        );
+        set_brush_color(&brushes.text, theme.secondary);
+        draw_text(
+            target,
+            &format!("Version {}", env!("CARGO_PKG_VERSION")),
+            &formats.card_desc,
+            &D2D_RECT_F {
+                left,
+                top: (ABOUT_CARD_Y + 46.0) * scale,
+                right,
+                bottom: (ABOUT_CARD_Y + 66.0) * scale,
+            },
+            &brushes.text,
+        );
+
+        self.draw_section(
+            target,
+            formats,
+            brushes,
+            theme,
+            "Repository",
+            REPO_SECTION_Y * scale,
+        );
+        let repo = RectF {
+            x: CARD_X * scale,
+            y: REPO_CARD_Y * scale,
+            w: CARD_W * scale,
+            h: REPO_CARD_H * scale,
+        };
+        fill_round(target, &brushes.shape, repo, card_radius, theme.card, 1.0);
+        stroke_round(target, &brushes.shape, repo, card_radius, theme.border, 1.0);
+
+        let repo_button = scaled_rect(repo_button_rect(), scale);
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            "GitHub repository",
+            &formats.card_title,
+            &D2D_RECT_F {
+                left,
+                top: (REPO_CARD_Y + 20.0) * scale,
+                right: repo_button.x - 12.0 * scale,
+                bottom: (REPO_CARD_Y + 44.0) * scale,
+            },
+            &brushes.text,
+        );
+        self.draw_secondary_button(
+            target,
+            formats,
+            brushes,
+            theme,
+            repo_button,
+            "Open on GitHub",
+            Hit::Repo,
+            Focus::Repo,
+        );
+
+        set_brush_color(&brushes.text, theme.hint);
+        draw_text(
+            target,
+            "Tab / Space select   Esc back",
+            &formats.hint,
+            &D2D_RECT_F {
+                left: 24.0 * scale,
+                top: BUTTON_Y * scale,
+                right: 340.0 * scale,
+                bottom: (BUTTON_Y + BUTTON_H) * scale,
+            },
+            &brushes.text,
+        );
+        let back = RectF {
+            x: (WIDTH - 24.0 - BACK_W) * scale,
+            y: BUTTON_Y * scale,
+            w: BACK_W * scale,
+            h: BUTTON_H * scale,
+        };
+        let back_hover = self.hover == Some(Hit::Back) || self.focus == Focus::Back;
+        fill_round(
+            target,
+            &brushes.shape,
+            back,
+            8.0 * scale,
+            if back_hover {
+                theme.accent_hover
+            } else {
+                theme.accent
+            },
+            1.0,
+        );
+        if self.focus == Focus::Back {
+            stroke_round(
+                target,
+                &brushes.shape,
+                back,
+                8.0 * scale,
+                theme.on_accent,
+                1.5,
+            );
+        }
+        set_brush_color(&brushes.text, theme.on_accent);
+        draw_text(
+            target,
+            "Back to settings",
+            &formats.button,
+            &rect_from(back),
+            &brushes.text,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_section(
         &self,
@@ -984,7 +1187,7 @@ impl SettingsWindow {
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
-        hit_test(x, y, self.scale)
+        hit_test(x, y, self.scale, self.show_about)
     }
 
     pub(crate) fn mouse_move(&mut self, x: i32, y: i32) {
@@ -1016,6 +1219,19 @@ impl SettingsWindow {
 
     pub(crate) fn click(&mut self, x: i32, y: i32) -> SettingsAction {
         match self.hit_at(x, y) {
+            Some(Hit::Info) => {
+                self.toggle_about();
+                SettingsAction::None
+            }
+            Some(Hit::Repo) => {
+                self.focus = Focus::Repo;
+                self.invalidate();
+                SettingsAction::OpenRepository
+            }
+            Some(Hit::Back) => {
+                self.set_about(false);
+                SettingsAction::None
+            }
             Some(Hit::Autostart) => {
                 self.autostart_enabled = !self.autostart_enabled;
                 self.focus = Focus::Autostart;
@@ -1055,20 +1271,47 @@ impl SettingsWindow {
         }
     }
 
+    fn toggle_about(&mut self) {
+        self.set_about(!self.show_about);
+    }
+
+    fn set_about(&mut self, about: bool) {
+        self.show_about = about;
+        self.hover = None;
+        self.focus = Focus::Info;
+        self.invalidate();
+    }
+
     pub(crate) fn key(&mut self, vk: u32, backwards: bool) -> SettingsKeyAction {
         if vk == u32::from(VK_ESCAPE.0) {
+            if self.show_about {
+                self.set_about(false);
+                return SettingsKeyAction::None;
+            }
             return SettingsKeyAction::Cancel;
         }
         if vk == u32::from(VK_RETURN.0) {
+            if self.show_about {
+                return match self.focus {
+                    Focus::Repo => SettingsKeyAction::OpenRepository,
+                    _ => {
+                        self.set_about(false);
+                        SettingsKeyAction::None
+                    }
+                };
+            }
             return SettingsKeyAction::Save;
         }
         if vk == u32::from(VK_TAB.0) {
-            self.focus = self.focus.next(backwards);
+            self.focus = self.focus.next(backwards, self.show_about);
             self.invalidate();
             return SettingsKeyAction::None;
         }
         if vk == u32::from(VK_SPACE.0) {
             match self.focus {
+                Focus::Info => self.toggle_about(),
+                Focus::Repo => return SettingsKeyAction::OpenRepository,
+                Focus::Back => self.set_about(false),
                 Focus::Autostart => {
                     self.autostart_enabled = !self.autostart_enabled;
                     self.invalidate();
@@ -1108,8 +1351,11 @@ impl SettingsWindow {
         }
         let local_x = (screen_x - rect.left) as f32 / self.scale;
         let local_y = (screen_y - rect.top) as f32 / self.scale;
-        // Header is draggable except the close button.
-        if local_y < 64.0 && !CLOSE_RECT.contains(local_x, local_y) {
+        // Header is draggable except the header buttons.
+        if local_y < 64.0
+            && !CLOSE_RECT.contains(local_x, local_y)
+            && !INFO_RECT.contains(local_x, local_y)
+        {
             return HTCAPTION as isize;
         }
         HTCLIENT as isize
@@ -1162,12 +1408,42 @@ fn data_copy_rect() -> RectF {
     }
 }
 
-fn hit_test(x: i32, y: i32, scale: f32) -> Option<Hit> {
+fn repo_button_rect() -> RectF {
+    RectF {
+        x: CARD_X + CARD_W - 16.0 - REPO_BUTTON_W,
+        y: REPO_CARD_Y + (REPO_CARD_H - REPO_BUTTON_H) / 2.0,
+        w: REPO_BUTTON_W,
+        h: REPO_BUTTON_H,
+    }
+}
+
+fn back_rect() -> RectF {
+    RectF {
+        x: WIDTH - 24.0 - BACK_W,
+        y: BUTTON_Y,
+        w: BACK_W,
+        h: BUTTON_H,
+    }
+}
+
+fn hit_test(x: i32, y: i32, scale: f32, about: bool) -> Option<Hit> {
     let scale = scale.max(0.5);
     let px = x as f32 / scale;
     let py = y as f32 / scale;
+    if INFO_RECT.contains(px, py) {
+        return Some(Hit::Info);
+    }
     if CLOSE_RECT.contains(px, py) {
         return Some(Hit::Close);
+    }
+    if about {
+        if repo_button_rect().contains(px, py) {
+            return Some(Hit::Repo);
+        }
+        if back_rect().contains(px, py) {
+            return Some(Hit::Back);
+        }
+        return None;
     }
     if (RectF {
         x: CARD_X,
@@ -1255,15 +1531,6 @@ fn create_formats(factory: &IDWriteFactory, scale: f32) -> anyhow::Result<Format
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         )?,
-        subtitle: create_format(
-            factory,
-            "Segoe UI Variable Text",
-            "Segoe UI",
-            12.5 * scale,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
-        )?,
         section: create_format(
             factory,
             "Segoe UI Variable Text",
@@ -1323,6 +1590,15 @@ fn create_formats(factory: &IDWriteFactory, scale: f32) -> anyhow::Result<Format
             "Segoe Fluent Icons",
             "Segoe MDL2 Assets",
             11.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        )?,
+        info_icon: create_format(
+            factory,
+            "Segoe Fluent Icons",
+            "Segoe MDL2 Assets",
+            16.0 * scale,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
@@ -1680,12 +1956,14 @@ mod tests {
             Focus::DataCopy,
             Focus::Save,
             Focus::Cancel,
+            Focus::Info,
             Focus::Autostart,
         ] {
-            focus = focus.next(false);
+            focus = focus.next(false, false);
             assert_eq!(focus, expected);
         }
         for expected in [
+            Focus::Info,
             Focus::Cancel,
             Focus::Save,
             Focus::DataCopy,
@@ -1694,9 +1972,18 @@ mod tests {
             Focus::PromptRestore,
             Focus::Autostart,
         ] {
-            focus = focus.next(true);
+            focus = focus.next(true, false);
             assert_eq!(focus, expected);
         }
+    }
+
+    #[test]
+    fn about_focus_cycles_between_info_repository_and_back() {
+        let focus = Focus::Info;
+        assert_eq!(focus.next(false, true), Focus::Repo);
+        assert_eq!(Focus::Repo.next(false, true), Focus::Back);
+        assert_eq!(Focus::Back.next(false, true), Focus::Info);
+        assert_eq!(Focus::Info.next(true, true), Focus::Back);
     }
 
     #[test]
@@ -1707,6 +1994,7 @@ mod tests {
                     (x * scale).round() as i32,
                     (y * scale).round() as i32,
                     scale,
+                    false,
                 )
             };
             assert_eq!(at(100.0, 140.0), Some(Hit::Autostart));
@@ -1719,8 +2007,32 @@ mod tests {
             assert_eq!(at(168.0, 513.0), None);
             assert_eq!(at(362.0, 588.0), Some(Hit::Cancel));
             assert_eq!(at(468.0, 588.0), Some(Hit::Save));
+            assert_eq!(at(464.0, 34.0), Some(Hit::Info));
             assert_eq!(at(504.0, 34.0), Some(Hit::Close));
             assert_eq!(at(10.0, 10.0), None);
+        }
+    }
+
+    #[test]
+    fn hit_test_in_about_view_uses_about_controls_only() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let at = |x: f32, y: f32| {
+                hit_test(
+                    (x * scale).round() as i32,
+                    (y * scale).round() as i32,
+                    scale,
+                    true,
+                )
+            };
+            assert_eq!(at(464.0, 34.0), Some(Hit::Info));
+            assert_eq!(at(504.0, 34.0), Some(Hit::Close));
+            assert_eq!(at(400.0, 265.0), Some(Hit::Repo));
+            assert_eq!(at(420.0, 588.0), Some(Hit::Back));
+            assert_eq!(at(340.0, 588.0), None);
+            assert_eq!(at(168.0, 513.0), None);
+            assert_eq!(at(100.0, 140.0), None);
+            assert_eq!(at(100.0, 255.0), None);
+            assert_eq!(at(100.0, 370.0), None);
         }
     }
 }
