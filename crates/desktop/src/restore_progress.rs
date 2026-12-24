@@ -229,7 +229,7 @@ pub(crate) struct RestoreProgressWindow {
 impl RestoreProgressWindow {
     /// Creates the hidden toast window. `app_ptr` is stored in `GWLP_USERDATA`
     /// by `WM_NCCREATE` so the window procedure can call back into `App`.
-    pub(crate) fn create(_app: &App, app_ptr: *mut App) -> anyhow::Result<Self> {
+    pub(crate) fn create(app_ptr: *mut App) -> anyhow::Result<Self> {
         // SAFETY: GetModuleHandleW(NULL) returns this executable's module handle.
         let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.context("GetModuleHandleW")?;
         let hinstance = HINSTANCE(module.0);
@@ -1055,5 +1055,51 @@ mod tests {
         let (x, y) = place_toast(narrow, 360, 92, 90);
         assert_eq!(x, 0);
         assert_eq!(y, 500 - 92 - 90);
+    }
+
+    #[test]
+    fn creates_hit_tests_and_destroys_the_progress_window() {
+        let window = RestoreProgressWindow::create(std::ptr::null_mut()).expect("progress window");
+        let hwnd = window.hwnd;
+        assert!(unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool());
+
+        let hit = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST,
+                Some(windows::Win32::Foundation::WPARAM(0)),
+                Some(windows::Win32::Foundation::LPARAM(0)),
+            )
+        };
+        assert_eq!(
+            hit.0,
+            windows::Win32::UI::WindowsAndMessaging::HTCLIENT as isize
+        );
+        let activate = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE,
+                Some(windows::Win32::Foundation::WPARAM(0)),
+                Some(windows::Win32::Foundation::LPARAM(0)),
+            )
+        };
+        assert_eq!(
+            activate.0,
+            windows::Win32::UI::WindowsAndMessaging::MA_NOACTIVATE as isize
+        );
+        let erase = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND,
+                Some(windows::Win32::Foundation::WPARAM(0)),
+                Some(windows::Win32::Foundation::LPARAM(0)),
+            )
+        };
+        assert_eq!(erase.0, 1);
+
+        window.destroy();
+        assert!(
+            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
+        );
     }
 }

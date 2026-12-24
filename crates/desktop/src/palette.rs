@@ -1728,4 +1728,36 @@ mod tests {
         assert!(append_query_char(&mut search, 'b', None));
         assert_eq!(search.chars().count(), MAX_LABEL_CHARS + 1);
     }
+
+    #[test]
+    fn creates_hit_tests_and_destroys_the_palette_window() {
+        let palette = Palette::create(std::ptr::null_mut()).expect("palette window");
+        let hwnd = palette.hwnd();
+        assert!(unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool());
+        let hit = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST,
+                Some(windows::Win32::Foundation::WPARAM(0)),
+                Some(windows::Win32::Foundation::LPARAM(0)),
+            )
+        };
+        assert_eq!(
+            hit.0,
+            windows::Win32::UI::WindowsAndMessaging::HTCLIENT as isize
+        );
+        let erase = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND,
+                Some(windows::Win32::Foundation::WPARAM(0)),
+                Some(windows::Win32::Foundation::LPARAM(0)),
+            )
+        };
+        assert_eq!(erase.0, 1);
+        palette.destroy();
+        assert!(
+            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
+        );
+    }
 }

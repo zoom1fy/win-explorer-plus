@@ -1639,7 +1639,7 @@ impl App {
         }
         if self.restore_progress.is_none() {
             let app_ptr: *mut App = self;
-            match RestoreProgressWindow::create(self, app_ptr) {
+            match RestoreProgressWindow::create(app_ptr) {
                 Ok(window) => self.restore_progress = Some(window),
                 Err(error) => {
                     tracing::warn!(%error, "failed to create the restore progress window");

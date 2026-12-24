@@ -302,6 +302,20 @@ impl SettingsWindow {
     /// `app_ptr` is stored in `GWLP_USERDATA` so the window procedure can call
     /// back into the single `App` owned by `main`.
     pub fn create(app: &App, app_ptr: *mut App) -> anyhow::Result<Self> {
+        Self::create_with(
+            app.settings.startup.prompt_restore,
+            app.settings.autosave.enabled,
+            app.paths.root().display().to_string(),
+            app_ptr,
+        )
+    }
+
+    fn create_with(
+        prompt_restore_enabled: bool,
+        autosave_enabled: bool,
+        data_path: String,
+        app_ptr: *mut App,
+    ) -> anyhow::Result<Self> {
         // SAFETY: GetModuleHandleW(NULL) returns the module handle of this executable.
         let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.context("GetModuleHandleW")?;
         let hinstance = HINSTANCE(module.0);
@@ -383,15 +397,15 @@ impl SettingsWindow {
             formats,
             brushes: None,
             autostart_enabled: autostart::is_enabled(),
-            prompt_restore_enabled: app.settings.startup.prompt_restore,
-            autosave_enabled: app.settings.autosave.enabled,
+            prompt_restore_enabled,
+            autosave_enabled,
             focus: Focus::Autostart,
             hover: None,
             dark,
             accent,
             scale,
             tracking_mouse: false,
-            data_path: app.paths.root().display().to_string(),
+            data_path,
             show_about: false,
         })
     }
@@ -2034,5 +2048,32 @@ mod tests {
             assert_eq!(at(100.0, 255.0), None);
             assert_eq!(at(100.0, 370.0), None);
         }
+    }
+
+    #[test]
+    fn creates_hit_tests_and_destroys_the_settings_window() {
+        let window =
+            SettingsWindow::create_with(true, true, r"C:\data".to_owned(), std::ptr::null_mut())
+                .expect("settings window");
+        let hwnd = window.hwnd;
+        assert!(unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool());
+
+        let mut rect = RECT::default();
+        // SAFETY: valid window handle and out pointer.
+        unsafe { GetWindowRect(hwnd, &mut rect) }.expect("window rect");
+        let scale = window.scale;
+        let caption_x = rect.left + (120.0 * scale).round() as i32;
+        let caption_y = rect.top + (12.0 * scale).round() as i32;
+        assert_eq!(window.nc_hit_test(caption_x, caption_y), HTCAPTION as isize);
+        let close_x = rect.left + ((CLOSE_RECT.x + CLOSE_RECT.w / 2.0) * scale).round() as i32;
+        let close_y = rect.top + ((CLOSE_RECT.y + CLOSE_RECT.h / 2.0) * scale).round() as i32;
+        assert_eq!(window.nc_hit_test(close_x, close_y), HTCLIENT as isize);
+        let body_y = rect.top + (100.0 * scale).round() as i32;
+        assert_eq!(window.nc_hit_test(caption_x, body_y), HTCLIENT as isize);
+
+        window.destroy();
+        assert!(
+            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
+        );
     }
 }

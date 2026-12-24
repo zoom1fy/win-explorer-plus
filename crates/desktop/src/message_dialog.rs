@@ -1425,4 +1425,30 @@ mod tests {
             assert_eq!(at(10.0, 10.0), None);
         }
     }
+
+    #[test]
+    fn opens_static_hit_tests_and_destroys_the_message_dialog_window() {
+        let spec = DialogSpec::confirm("Title", "Message", "OK", "Cancel");
+        let (state, hwnd) = DialogState::open(None, &spec).expect("dialog window");
+        assert!(unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool());
+
+        let mut rect = RECT::default();
+        // SAFETY: valid window handle and out pointer.
+        unsafe { GetWindowRect(hwnd, &mut rect) }.expect("window rect");
+        let scale = state.scale;
+        let caption_x = rect.left + (20.0 * scale).round() as i32;
+        let caption_y = rect.top + (10.0 * scale).round() as i32;
+        assert_eq!(state.nc_hit_test(caption_x, caption_y), HTCAPTION as isize);
+        let close_x = rect.left + ((CLOSE_RECT.x + CLOSE_RECT.w / 2.0) * scale).round() as i32;
+        let close_y = rect.top + ((CLOSE_RECT.y + CLOSE_RECT.h / 2.0) * scale).round() as i32;
+        assert_eq!(state.nc_hit_test(close_x, close_y), HTCLIENT as isize);
+        let body_y = rect.top + (100.0 * scale).round() as i32;
+        assert_eq!(state.nc_hit_test(caption_x, body_y), HTCLIENT as isize);
+
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(
+            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
+        );
+        drop(state);
+    }
 }

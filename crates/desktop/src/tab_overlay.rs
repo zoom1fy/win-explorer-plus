@@ -3695,6 +3695,35 @@ impl Drop for HiResTimer {
     }
 }
 
+/// Registers the window class used by the overlay context menu popup.
+///
+/// Called once on the overlay thread before any menu window is created; tests
+/// call it directly to exercise the real menu window lifecycle.
+pub(crate) fn register_overlay_menu_class(hinstance: HINSTANCE) -> anyhow::Result<()> {
+    let menu_class_name = win::wide(OVERLAY_MENU_CLASS);
+    let menu_wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(overlay_menu_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: crate::app_icon::large(),
+        // SAFETY: IDC_ARROW is a shared system cursor.
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        hbrBackground: Default::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: PCWSTR(menu_class_name.as_ptr()),
+        hIconSm: crate::app_icon::small(),
+    };
+    // SAFETY: `menu_wc` is fully initialized with cbSize and a valid class name.
+    let menu_atom = unsafe { RegisterClassExW(&menu_wc) };
+    if menu_atom == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+        anyhow::bail!("RegisterClassExW(context menu) failed");
+    }
+    Ok(())
+}
+
 fn run(
     client: Arc<ExplorerClient>,
     tab_index: TabIndex,
@@ -3752,26 +3781,8 @@ fn run(
         tracing::warn!("tab overlay: RegisterClassExW(alias editor) failed");
         return;
     }
-    let menu_class_name = win::wide(OVERLAY_MENU_CLASS);
-    let menu_wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: WNDCLASS_STYLES(0),
-        lpfnWndProc: Some(overlay_menu_wnd_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: hinstance,
-        hIcon: crate::app_icon::large(),
-        // SAFETY: IDC_ARROW is a shared system cursor.
-        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-        hbrBackground: Default::default(),
-        lpszMenuName: PCWSTR::null(),
-        lpszClassName: PCWSTR(menu_class_name.as_ptr()),
-        hIconSm: crate::app_icon::small(),
-    };
-    // SAFETY: `menu_wc` is fully initialized with cbSize and a valid class name.
-    let menu_atom = unsafe { RegisterClassExW(&menu_wc) };
-    if menu_atom == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
-        tracing::warn!("tab overlay: RegisterClassExW(context menu) failed");
+    if let Err(error) = register_overlay_menu_class(hinstance) {
+        tracing::warn!(%error, "tab overlay: failed to register context menu class");
         return;
     }
     // SAFETY: creates the single-threaded D2D factory.

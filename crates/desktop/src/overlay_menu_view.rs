@@ -1036,3 +1036,47 @@ fn rgb(r: f32, g: f32, b: f32) -> D2D1_COLOR_F {
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTCLIENT, IsWindow, SendMessageW, WM_ERASEBKGND, WM_NCHITTEST,
+    };
+    use windows::core::PCWSTR;
+
+    #[test]
+    fn opens_static_hit_tests_and_destroys_the_menu_window() {
+        // SAFETY: a null module name requests the current executable's module handle.
+        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.expect("module handle");
+        let hinstance = HINSTANCE(module.0);
+        crate::tab_overlay::register_overlay_menu_class(hinstance).expect("register menu class");
+        let spec = MenuOpenSpec {
+            app_ptr: std::ptr::null(),
+            hinstance,
+            entries: crate::overlay_menu::tab_menu_entries(None, false),
+            submenu_entries: crate::overlay_menu::color_menu_entries(None),
+            cursor: (100, 100),
+            appearance: MenuAppearance {
+                scale: 1.0,
+                dark: true,
+                accent: (0.0, 0.47, 0.83),
+                work_area: PixelRect::new(0, 0, 1920, 1080).expect("work area"),
+            },
+        };
+        let menu = OverlayMenu::open(spec).expect("overlay menu window");
+        assert!(menu.windows_alive());
+        let hwnd = menu.main.hwnd;
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+
+        let hit = unsafe { SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(hit.0, HTCLIENT as isize);
+        let erase = unsafe { SendMessageW(hwnd, WM_ERASEBKGND, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(erase.0, 1);
+
+        drop(menu);
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+    }
+}
