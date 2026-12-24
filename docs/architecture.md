@@ -856,8 +856,8 @@ pub enum EngineEvent {
 * `store`: `StoreError { Io, Serde, SchemaTooNew, Corrupt }`.
 * `cli`/`desktop`: `anyhow` только на верхнем уровне.
 * Логи: `tracing` + `tracing-subscriber`, JSON-опционально; поля `op`, `hwnd`, `index`, `location`, `ms`.
-* Ротация: файл 5 МБ × 3.
-* Паника: `panic = "abort"`; перед abort — `tracing::error!` через hook (без восстановления состояния).
+* Ротация: файл 5 МиБ; ротация в `.<NNN>`-части, храним последние 7 файлов на префикс.
+* Паника: hook в `wxp-logging` пишет `tracing::error!` (сообщение, место, поток, backtrace при `RUST_BACKTRACE`) синхронно в лог, затем вызывает прежний hook; при `panic = "abort"` процесс завершается без восстановления состояния.
 
 ---
 

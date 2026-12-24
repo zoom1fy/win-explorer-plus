@@ -33,7 +33,6 @@ serde_json = "1.0"
 tempfile = "3.27"
 thiserror = "2.0"
 tracing = "0.1"
-tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uiautomation = "0.26"
 uuid = { version = "1.29", features = ["v4", "serde"] }

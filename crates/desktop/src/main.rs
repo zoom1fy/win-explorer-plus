@@ -73,7 +73,7 @@ fn main() -> std::process::ExitCode {
 fn run() -> anyhow::Result<()> {
     let paths = Paths::discover()?;
     paths.ensure()?;
-    let _log_guard = wxp_logging::init(&paths, "wxp-desktop.log", LOG_FILTER)?;
+    wxp_logging::init(&paths, "wxp-desktop.log", LOG_FILTER)?;
     tracing::info!("WinExplorer+ v{} starting", env!("CARGO_PKG_VERSION"));
 
     // Single instance: a named mutex that lives as long as this process.

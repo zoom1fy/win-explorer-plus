@@ -29,7 +29,7 @@ fn run() -> anyhow::Result<ExitCode> {
 
     let paths = Paths::discover()?;
     paths.ensure()?;
-    let _log_guard = wxp_logging::init(&paths, "wxp.log", LOG_FILTER)?;
+    wxp_logging::init(&paths, "wxp.log", LOG_FILTER)?;
 
     match arguments.command {
         cli::Command::Doctor { json } => {

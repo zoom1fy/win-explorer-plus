@@ -7,16 +7,23 @@
 //! into numbered parts of the same day. Only the most recent [`MAX_LOG_FILES`]
 //! files (daily files and parts together) are kept per log prefix, so the logs
 //! directory stays within roughly 35 MiB. `RUST_LOG` overrides both filters.
+//!
+//! Writes are synchronous under a mutex so a panic report emitted by the
+//! installed panic hook reaches the file before `panic = "abort"` terminates
+//! the process.
 
+use std::any::Any;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::panic::PanicHookInfo;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use wxp_store::Paths;
@@ -27,11 +34,11 @@ pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// Number of log files kept per prefix (daily files and size-rotated parts).
 pub const MAX_LOG_FILES: usize = 7;
 
-/// Initializes tracing and returns the guard that keeps the file writer alive.
+/// Initializes tracing and installs the panic-reporting hook.
 ///
 /// * `file_prefix` — rolling file prefix, e.g. `"wxp.log"`;
 /// * `file_filter` — default filter for the file layer when `RUST_LOG` is unset.
-pub fn init(paths: &Paths, file_prefix: &str, file_filter: &str) -> anyhow::Result<WorkerGuard> {
+pub fn init(paths: &Paths, file_prefix: &str, file_filter: &str) -> anyhow::Result<()> {
     let file = DailyLogWriter::new(
         paths.logs_dir(),
         file_prefix,
@@ -39,7 +46,7 @@ pub fn init(paths: &Paths, file_prefix: &str, file_filter: &str) -> anyhow::Resu
         MAX_LOG_FILES,
     )
     .context("initialize log file")?;
-    let (writer, guard) = tracing_appender::non_blocking(file);
+    let writer = SharedLogWriter::new(file);
 
     let file_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(file_filter));
@@ -62,7 +69,102 @@ pub fn init(paths: &Paths, file_prefix: &str, file_filter: &str) -> anyhow::Resu
         .try_init()
         .context("initialize tracing")?;
 
-    Ok(guard)
+    install_panic_hook();
+    Ok(())
+}
+
+/// Logs panics through `tracing` before the previous hook runs, so diagnostics
+/// contain the message, source location, thread and an optional backtrace even
+/// when `panic = "abort"` ends the process immediately.
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report_panic(info);
+        previous(info);
+    }));
+}
+
+fn report_panic(info: &PanicHookInfo<'_>) {
+    let message = panic_payload(info.payload());
+    let location = info.location().map_or_else(
+        || "unknown".to_owned(),
+        |location| {
+            format!(
+                "{}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            )
+        },
+    );
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("unnamed");
+    let backtrace = std::backtrace::Backtrace::capture();
+    if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+        tracing::error!(
+            message = %message,
+            %location,
+            thread = thread,
+            %backtrace,
+            "application panic"
+        );
+    } else {
+        tracing::error!(
+            message = %message,
+            %location,
+            thread = thread,
+            "application panic"
+        );
+    }
+}
+
+fn panic_payload(payload: &(dyn Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+struct SharedLogWriter {
+    inner: Mutex<DailyLogWriter>,
+}
+
+impl SharedLogWriter {
+    fn new(inner: DailyLogWriter) -> Self {
+        Self {
+            inner: Mutex::new(inner),
+        }
+    }
+}
+
+struct SharedLogWriterGuard<'a> {
+    inner: MutexGuard<'a, DailyLogWriter>,
+}
+
+impl<'a> MakeWriter<'a> for SharedLogWriter {
+    type Writer = SharedLogWriterGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedLogWriterGuard {
+            inner: match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            },
+        }
+    }
+}
+
+impl Write for SharedLogWriterGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Daily, size-capped log sink. Rotation happens before writing whenever the
@@ -422,5 +524,20 @@ mod tests {
         assert_eq!(utc_date_string(0), "1970-01-01");
         assert_eq!(utc_date_string(1_709_164_800), "2024-02-29");
         assert_eq!(utc_date_string(1_735_000_000), "2024-12-24");
+    }
+
+    #[test]
+    fn extracts_string_and_non_string_panic_payloads() {
+        let borrowed: &'static str = "borrowed panic";
+        let payload: &(dyn Any + Send) = &borrowed;
+        assert_eq!(panic_payload(payload), "borrowed panic");
+
+        let owned = String::from("owned panic");
+        let payload: &(dyn Any + Send) = &owned;
+        assert_eq!(panic_payload(payload), "owned panic");
+
+        let number = 42_u32;
+        let payload: &(dyn Any + Send) = &number;
+        assert_eq!(panic_payload(payload), "non-string panic payload");
     }
 }
