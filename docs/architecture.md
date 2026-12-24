@@ -548,7 +548,7 @@ write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  re
 * имя файла = UUID, не зависит от отображаемого имени; при `list` читаются только `*.json` (`.bak` и посторонние файлы игнорируются);
 * пресет валидируется при записи и при чтении; невалидный или нечитаемый файл уходит в `corrupt/`, `list` продолжает работать с остальными;
 * запрет дублей имён пресетов — на уровне сервиса, не хранилища (сравнение без учёта регистра после trim);
-* история сессий: `save()` пишет копию в `sessions/<millis>-<seq>.json` и удаляет самые старые файлы, оставляя 5 (`SESSION_HISTORY_LIMIT`); `history()` возвращает записи от новых к старым и пропускает нечитаемые файлы;
+* история сессий: `save()` пишет копию в `sessions/<millis>-<seq>.json` и удаляет самые старые файлы, оставляя `history_limit` снимков (по умолчанию 5, `SESSION_HISTORY_LIMIT`; настраивается в `settings.json`); `history()` возвращает записи от новых к старым и пропускает нечитаемые файлы;
 * один писатель: `cli` и `desktop` могут писать одновременно (например, `wxp preset save` при
   запущенном трее); запись атомарна, побеждает последний. Named mutex вокруг записи не вводили —
   вернёмся к этому, если появятся конкурентные сценарии, где «последний победитель» недостаточно;
@@ -621,14 +621,19 @@ crates/desktop/src/
   восстановление сбрасывает состояние и снимает старый таймер; при `WM_CLOSE`/shutdown окно
   уничтожается. Сбой создания окна логируется и не прерывает restore (статус трея и
   уведомления работают как раньше).
-* `settings.json` (`wxp_store::Settings`): `autosave.{enabled, poll_interval_ms, debounce_ms}`,
-  `startup.prompt_restore`; значения клампятся (`MIN_POLL_INTERVAL_MS`..`MAX_INTERVAL_MS`),
-  битый JSON уходит в `corrupt/` и заменяется дефолтами. Галочка autostart читает/пишет
-  реестр, а не `settings.json`.
+* `settings.json` (`wxp_store::Settings`): `autosave.{enabled, poll_interval_ms, debounce_ms, history_limit}`,
+  `startup.{prompt_restore, start_minimized}`; `poll_interval_ms` нормализуется к пресетам
+  `AUTOSAVE_INTERVAL_OPTIONS_MS` (10 с / 30 с / 60 с / 5 мин), остальные значения клампятся
+  (`MIN_SNAPSHOT_LIMIT..MAX_SNAPSHOT_LIMIT`), битый JSON уходит в `corrupt/` и заменяется
+  дефолтами. Галочка autostart читает/пишет реестр, а не `settings.json`; при
+  `start_minimized = false` без флага `--background` приложение открывает окно настроек
+  при запуске, а команда автозапуска пишется без `--background`.
 * Окно настроек (`settings_window.rs`): безрамочный `WS_POPUP | WS_THICKFRAME`
   с DWM `DWMSBT_TRANSIENTWINDOW`, `DWMWCP_ROUND`, `DwmExtendFrameIntoClientArea` и
   прозрачным Direct2D clear; контент рисуется Direct2D/DirectWrite (Segoe UI Variable
-  с fallback) — карточки-переключатели autostart, restore prompt и autosave,
+  с fallback) — карточки-переключатели autostart, start minimized, restore prompt и autosave,
+  stepper-строки autosave interval (варианты 10 с / 30 с / 60 с / 5 мин) и snapshot limit
+  (кнопки `-`/`+`, `Left`/`Right` с клавиатуры; snapshot limit доступен всегда),
   карточка Data folder с кнопками Open folder / Copy path (открытие папки через `ShellExecuteW`,
   копирование пути в буфер обмена), подсказка хоткеев и кнопки Cancel/Save; состояния наведения/фокуса и hit-testing
   считаются в DIP и масштабируются по DPI (`WM_DPICHANGED`), заголовок перетаскивает

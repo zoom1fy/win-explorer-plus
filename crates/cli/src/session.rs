@@ -24,9 +24,20 @@ pub fn run(paths: &Paths, command: SessionCommand) -> anyhow::Result<ExitCode> {
     }
 }
 
+fn session_store(paths: &Paths) -> FileSessionStore {
+    let limit = match wxp_store::load_settings(paths) {
+        Ok(settings) => settings.autosave.history_limit,
+        Err(error) => {
+            tracing::warn!(%error, "cannot load settings; using the default snapshot limit");
+            wxp_store::SESSION_HISTORY_LIMIT
+        }
+    };
+    FileSessionStore::with_history_limit(paths.clone(), limit)
+}
+
 fn capture(paths: &Paths, out: Option<&Path>) -> anyhow::Result<ExitCode> {
     let client = ExplorerClient::start()?;
-    let store = FileSessionStore::new(paths.clone());
+    let store = session_store(paths);
     let service = SessionService::new(&client, &store);
 
     let started = Instant::now();
@@ -67,7 +78,7 @@ fn show(paths: &Paths, file: Option<&Path>, json: bool) -> anyhow::Result<ExitCo
 }
 
 fn history(paths: &Paths, json: bool) -> anyhow::Result<ExitCode> {
-    let store = FileSessionStore::new(paths.clone());
+    let store = session_store(paths);
     let entries = store.history()?;
 
     if json {
@@ -125,7 +136,7 @@ fn load_snapshot(paths: &Paths, file: Option<&Path>) -> anyhow::Result<Option<Se
             Ok(snapshot)
         }
         None => {
-            let store = FileSessionStore::new(paths.clone());
+            let store = session_store(paths);
             let snapshot = store.load().context("load session.json")?;
             Ok(snapshot)
         }

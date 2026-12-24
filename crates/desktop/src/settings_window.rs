@@ -1,12 +1,13 @@
 //! Modern custom-drawn settings window.
 //!
 //! The window is a borderless DWM-rounded popup painted with Direct2D and
-//! DirectWrite, matching the palette and tab overlay: three toggle cards
-//! (autostart, restore prompt, autosave), a data-folder card with Open folder /
-//! Copy path buttons, and Save / Cancel buttons. The header info button toggles
-//! an About view with version, license and repository details. Keyboard focus
-//! (Tab / Shift+Tab, Space, Enter, Esc) and mouse
-//! interaction are handled directly; there are no native child controls.
+//! DirectWrite, matching the palette and tab overlay: toggle cards for
+//! autostart, minimized startup, restore prompt and autosave, steppers for the
+//! autosave interval and snapshot history limit, a data-folder card with Open
+//! folder / Copy path buttons, and Save / Cancel buttons. The header info
+//! button toggles an About view with version, license and repository details.
+//! Keyboard focus (Tab / Shift+Tab, Space, Enter, Esc, Left/Right for steppers)
+//! and mouse interaction are handled directly; there are no native child controls.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -45,7 +46,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
@@ -62,30 +64,43 @@ use crate::app_icon;
 use crate::autostart;
 use crate::palette::system_uses_dark_theme;
 use crate::win;
+use wxp_store::{
+    AUTOSAVE_INTERVAL_OPTIONS_MS, MAX_SNAPSHOT_LIMIT, MIN_SNAPSHOT_LIMIT,
+    normalize_autosave_interval_ms,
+};
 
 pub const SETTINGS_CLASS: &str = "WxpSettingsWindow";
 pub const SETTINGS_TITLE: &str = "WinExplorer+ Settings";
 pub(crate) const REPOSITORY_URL: &str = "https://github.com/zoom1fy/win-explorer-plus";
 
 const WIDTH: f32 = 540.0;
-const HEIGHT: f32 = 630.0;
+const HEIGHT: f32 = 680.0;
 const CARD_X: f32 = 24.0;
 const CARD_W: f32 = 492.0;
-const CARD_H: f32 = 78.0;
-const AUTOSTART_Y: f32 = 102.0;
-const PROMPT_RESTORE_Y: f32 = 216.0;
+const CARD_H: f32 = 64.0;
+const VALUE_ROW_H: f32 = 46.0;
+const STARTUP_SECTION_Y: f32 = 76.0;
+const SESSION_SECTION_Y: f32 = 312.0;
+const AUTOSTART_Y: f32 = 96.0;
+const START_MINIMIZED_Y: f32 = 166.0;
+const PROMPT_RESTORE_Y: f32 = 236.0;
 const AUTOSAVE_Y: f32 = 330.0;
-const DATA_Y: f32 = 428.0;
-const DATA_H: f32 = 118.0;
+const INTERVAL_Y: f32 = 400.0;
+const HISTORY_Y: f32 = 452.0;
+const STEPPER_BUTTON: f32 = 28.0;
+const STEPPER_GAP: f32 = 6.0;
+const STEPPER_VALUE_W: f32 = 76.0;
+const DATA_Y: f32 = 508.0;
+const DATA_H: f32 = 100.0;
 const DATA_OPEN_X: f32 = CARD_X + 16.0;
 const DATA_OPEN_W: f32 = 124.0;
 const DATA_COPY_X: f32 = DATA_OPEN_X + DATA_OPEN_W + 8.0;
 const DATA_COPY_W: f32 = 112.0;
-const DATA_BUTTON_Y: f32 = DATA_Y + 70.0;
+const DATA_BUTTON_Y: f32 = DATA_Y + 58.0;
 const DATA_BUTTON_H: f32 = 30.0;
 const BUTTON_W: f32 = 96.0;
 const BUTTON_H: f32 = 36.0;
-const BUTTON_Y: f32 = 570.0;
+const BUTTON_Y: f32 = 624.0;
 const INFO_RECT: RectF = RectF {
     x: 448.0,
     y: 18.0,
@@ -113,8 +128,11 @@ const GLYPH_INFO: char = '\u{E946}';
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     Autostart,
+    StartMinimized,
     PromptRestore,
     Autosave,
+    AutosaveInterval,
+    HistoryLimit,
     DataOpen,
     DataCopy,
     Save,
@@ -126,10 +144,13 @@ enum Focus {
 
 impl Focus {
     fn next(self, backwards: bool, about: bool) -> Self {
-        const SETTINGS: [Focus; 8] = [
+        const SETTINGS: [Focus; 11] = [
             Focus::Autostart,
+            Focus::StartMinimized,
             Focus::PromptRestore,
             Focus::Autosave,
+            Focus::AutosaveInterval,
+            Focus::HistoryLimit,
             Focus::DataOpen,
             Focus::DataCopy,
             Focus::Save,
@@ -147,8 +168,13 @@ impl Focus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Autostart,
+    StartMinimized,
     PromptRestore,
     Autosave,
+    IntervalDecrease,
+    IntervalIncrease,
+    HistoryDecrease,
+    HistoryIncrease,
     DataOpen,
     DataCopy,
     Save,
@@ -284,8 +310,11 @@ pub struct SettingsWindow {
     formats: Option<Formats>,
     brushes: Option<Brushes>,
     autostart_enabled: bool,
+    start_minimized_enabled: bool,
     prompt_restore_enabled: bool,
     autosave_enabled: bool,
+    autosave_interval_ms: u64,
+    history_limit: usize,
     focus: Focus,
     hover: Option<Hit>,
     dark: bool,
@@ -304,15 +333,22 @@ impl SettingsWindow {
     pub fn create(app: &App, app_ptr: *mut App) -> anyhow::Result<Self> {
         Self::create_with(
             app.settings.startup.prompt_restore,
+            app.settings.startup.start_minimized,
             app.settings.autosave.enabled,
+            app.settings.autosave.poll_interval_ms,
+            app.settings.autosave.history_limit,
             app.paths.root().display().to_string(),
             app_ptr,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_with(
         prompt_restore_enabled: bool,
+        start_minimized_enabled: bool,
         autosave_enabled: bool,
+        autosave_interval_ms: u64,
+        history_limit: usize,
         data_path: String,
         app_ptr: *mut App,
     ) -> anyhow::Result<Self> {
@@ -397,8 +433,11 @@ impl SettingsWindow {
             formats,
             brushes: None,
             autostart_enabled: autostart::is_enabled(),
+            start_minimized_enabled,
             prompt_restore_enabled,
             autosave_enabled,
+            autosave_interval_ms: normalize_autosave_interval_ms(autosave_interval_ms),
+            history_limit: history_limit.clamp(MIN_SNAPSHOT_LIMIT, MAX_SNAPSHOT_LIMIT),
             focus: Focus::Autostart,
             hover: None,
             dark,
@@ -418,8 +457,20 @@ impl SettingsWindow {
         self.autosave_enabled
     }
 
+    pub(crate) fn start_minimized_checked(&self) -> bool {
+        self.start_minimized_enabled
+    }
+
     pub(crate) fn prompt_restore_checked(&self) -> bool {
         self.prompt_restore_enabled
+    }
+
+    pub(crate) fn autosave_interval_ms(&self) -> u64 {
+        self.autosave_interval_ms
+    }
+
+    pub(crate) fn history_limit(&self) -> usize {
+        self.history_limit
     }
 
     /// Destroys the window and releases Direct2D resources.
@@ -703,7 +754,14 @@ impl SettingsWindow {
         }
 
         // Section labels and cards.
-        self.draw_section(target, formats, brushes, theme, "Startup", 82.0 * scale);
+        self.draw_section(
+            target,
+            formats,
+            brushes,
+            theme,
+            "Startup",
+            STARTUP_SECTION_Y * scale,
+        );
         self.draw_toggle_card(
             target,
             formats,
@@ -728,6 +786,23 @@ impl SettingsWindow {
             theme,
             RectF {
                 x: CARD_X * scale,
+                y: START_MINIMIZED_Y * scale,
+                w: CARD_W * scale,
+                h: CARD_H * scale,
+            },
+            Hit::StartMinimized,
+            Focus::StartMinimized,
+            "Start minimized",
+            "Open in the tray without showing the settings window",
+            self.start_minimized_enabled,
+        );
+        self.draw_toggle_card(
+            target,
+            formats,
+            brushes,
+            theme,
+            RectF {
+                x: CARD_X * scale,
                 y: PROMPT_RESTORE_Y * scale,
                 w: CARD_W * scale,
                 h: CARD_H * scale,
@@ -738,7 +813,14 @@ impl SettingsWindow {
             "Ask before reopening the previous session when Windows starts",
             self.prompt_restore_enabled,
         );
-        self.draw_section(target, formats, brushes, theme, "Session", 310.0 * scale);
+        self.draw_section(
+            target,
+            formats,
+            brushes,
+            theme,
+            "Session",
+            SESSION_SECTION_Y * scale,
+        );
         self.draw_toggle_card(
             target,
             formats,
@@ -755,6 +837,33 @@ impl SettingsWindow {
             "Autosave session",
             "Remember open Explorer windows and tabs in the background",
             self.autosave_enabled,
+        );
+        let interval_value = format_interval(self.autosave_interval_ms);
+        self.draw_value_row(
+            target,
+            formats,
+            brushes,
+            theme,
+            INTERVAL_Y,
+            "Autosave interval",
+            "How often Explorer is polled (10 s - 5 min)",
+            &interval_value,
+            Hit::IntervalDecrease,
+            Hit::IntervalIncrease,
+            Focus::AutosaveInterval,
+        );
+        self.draw_value_row(
+            target,
+            formats,
+            brushes,
+            theme,
+            HISTORY_Y,
+            "Snapshot limit",
+            "Old snapshots kept in sessions/ (1-20)",
+            &self.history_limit.to_string(),
+            Hit::HistoryDecrease,
+            Hit::HistoryIncrease,
+            Focus::HistoryLimit,
         );
 
         // Data folder card.
@@ -773,9 +882,9 @@ impl SettingsWindow {
             &formats.card_title,
             &D2D_RECT_F {
                 left: (CARD_X + 16.0) * scale,
-                top: (DATA_Y + 12.0) * scale,
+                top: (DATA_Y + 10.0) * scale,
                 right: (CARD_X + CARD_W - 16.0) * scale,
-                bottom: (DATA_Y + 34.0) * scale,
+                bottom: (DATA_Y + 30.0) * scale,
             },
             &brushes.text,
         );
@@ -786,9 +895,9 @@ impl SettingsWindow {
             &formats.card_desc,
             &D2D_RECT_F {
                 left: (CARD_X + 16.0) * scale,
-                top: (DATA_Y + 34.0) * scale,
+                top: (DATA_Y + 30.0) * scale,
                 right: (CARD_X + CARD_W - 16.0) * scale,
-                bottom: (DATA_Y + 56.0) * scale,
+                bottom: (DATA_Y + 50.0) * scale,
             },
             &brushes.text,
         );
@@ -819,12 +928,12 @@ impl SettingsWindow {
         set_brush_color(&brushes.text, theme.hint);
         draw_text(
             target,
-            "Tab / Space   Enter save   Esc cancel",
+            "Tab  Space  ←/→  Enter save  Esc cancel",
             &formats.hint,
             &D2D_RECT_F {
                 left: 24.0 * scale,
                 top: BUTTON_Y * scale,
-                right: 300.0 * scale,
+                right: 310.0 * scale,
                 bottom: (BUTTON_Y + BUTTON_H) * scale,
             },
             &brushes.text,
@@ -1095,9 +1204,9 @@ impl SettingsWindow {
             &formats.card_title,
             &D2D_RECT_F {
                 left: rect.x + 16.0 * scale,
-                top: rect.y + 16.0 * scale,
+                top: rect.y + 8.0 * scale,
                 right: rect.x + rect.w - 76.0 * scale,
-                bottom: rect.y + 40.0 * scale,
+                bottom: rect.y + 30.0 * scale,
             },
             &brushes.text,
         );
@@ -1108,9 +1217,9 @@ impl SettingsWindow {
             &formats.card_desc,
             &D2D_RECT_F {
                 left: rect.x + 16.0 * scale,
-                top: rect.y + 40.0 * scale,
+                top: rect.y + 30.0 * scale,
                 right: rect.x + rect.w - 76.0 * scale,
-                bottom: rect.y + 62.0 * scale,
+                bottom: rect.y + 54.0 * scale,
             },
             &brushes.text,
         );
@@ -1159,6 +1268,150 @@ impl SettingsWindow {
                 theme.knob_off
             },
             1.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_value_row(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        formats: &Formats,
+        brushes: &Brushes,
+        theme: &Theme,
+        row_y: f32,
+        title: &str,
+        description: &str,
+        value: &str,
+        hit_decrease: Hit,
+        hit_increase: Hit,
+        focus: Focus,
+    ) {
+        let scale = self.scale;
+        let row = RectF {
+            x: CARD_X * scale,
+            y: row_y * scale,
+            w: CARD_W * scale,
+            h: VALUE_ROW_H * scale,
+        };
+        let focused = self.focus == focus;
+        let hovered = self.hover == Some(hit_decrease) || self.hover == Some(hit_increase);
+        fill_round(
+            target,
+            &brushes.shape,
+            row,
+            10.0 * scale,
+            if focused || hovered {
+                theme.card_hover
+            } else {
+                theme.card
+            },
+            1.0,
+        );
+        stroke_round(
+            target,
+            &brushes.shape,
+            row,
+            10.0 * scale,
+            if focused { theme.accent } else { theme.border },
+            if focused { 1.5 } else { 1.0 },
+        );
+
+        let label_right = (CARD_X + CARD_W - 168.0) * scale;
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            title,
+            &formats.card_title,
+            &D2D_RECT_F {
+                left: (CARD_X + 16.0) * scale,
+                top: (row_y + 5.0) * scale,
+                right: label_right,
+                bottom: (row_y + 24.0) * scale,
+            },
+            &brushes.text,
+        );
+        set_brush_color(&brushes.text, theme.secondary);
+        draw_text(
+            target,
+            description,
+            &formats.card_desc,
+            &D2D_RECT_F {
+                left: (CARD_X + 16.0) * scale,
+                top: (row_y + 24.0) * scale,
+                right: label_right,
+                bottom: (row_y + 43.0) * scale,
+            },
+            &brushes.text,
+        );
+
+        let (decrease, value_rect, increase) = stepper_rects(row_y);
+        self.draw_stepper_button(
+            target,
+            formats,
+            brushes,
+            theme,
+            scaled_rect(decrease, scale),
+            "-",
+            hit_decrease,
+        );
+        self.draw_stepper_button(
+            target,
+            formats,
+            brushes,
+            theme,
+            scaled_rect(increase, scale),
+            "+",
+            hit_increase,
+        );
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            value,
+            &formats.button,
+            &rect_from(scaled_rect(value_rect, scale)),
+            &brushes.text,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_stepper_button(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        formats: &Formats,
+        brushes: &Brushes,
+        theme: &Theme,
+        rect: RectF,
+        symbol: &str,
+        hit: Hit,
+    ) {
+        let hovered = self.hover == Some(hit);
+        fill_round(
+            target,
+            &brushes.shape,
+            rect,
+            6.0 * self.scale,
+            if hovered {
+                theme.button_secondary_hover
+            } else {
+                theme.button_secondary
+            },
+            1.0,
+        );
+        stroke_round(
+            target,
+            &brushes.shape,
+            rect,
+            6.0 * self.scale,
+            theme.border,
+            1.0,
+        );
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            symbol,
+            &formats.button,
+            &rect_from(rect),
+            &brushes.text,
         );
     }
 
@@ -1252,6 +1505,12 @@ impl SettingsWindow {
                 self.invalidate();
                 SettingsAction::None
             }
+            Some(Hit::StartMinimized) => {
+                self.start_minimized_enabled = !self.start_minimized_enabled;
+                self.focus = Focus::StartMinimized;
+                self.invalidate();
+                SettingsAction::None
+            }
             Some(Hit::PromptRestore) => {
                 self.prompt_restore_enabled = !self.prompt_restore_enabled;
                 self.focus = Focus::PromptRestore;
@@ -1261,6 +1520,30 @@ impl SettingsWindow {
             Some(Hit::Autosave) => {
                 self.autosave_enabled = !self.autosave_enabled;
                 self.focus = Focus::Autosave;
+                self.invalidate();
+                SettingsAction::None
+            }
+            Some(Hit::IntervalDecrease) => {
+                self.autosave_interval_ms = adjust_interval(self.autosave_interval_ms, -1);
+                self.focus = Focus::AutosaveInterval;
+                self.invalidate();
+                SettingsAction::None
+            }
+            Some(Hit::IntervalIncrease) => {
+                self.autosave_interval_ms = adjust_interval(self.autosave_interval_ms, 1);
+                self.focus = Focus::AutosaveInterval;
+                self.invalidate();
+                SettingsAction::None
+            }
+            Some(Hit::HistoryDecrease) => {
+                self.history_limit = adjust_history_limit(self.history_limit, -1);
+                self.focus = Focus::HistoryLimit;
+                self.invalidate();
+                SettingsAction::None
+            }
+            Some(Hit::HistoryIncrease) => {
+                self.history_limit = adjust_history_limit(self.history_limit, 1);
+                self.focus = Focus::HistoryLimit;
                 self.invalidate();
                 SettingsAction::None
             }
@@ -1321,6 +1604,22 @@ impl SettingsWindow {
             self.invalidate();
             return SettingsKeyAction::None;
         }
+        if vk == u32::from(VK_LEFT.0) || vk == u32::from(VK_RIGHT.0) {
+            let direction = if vk == u32::from(VK_LEFT.0) { -1 } else { 1 };
+            match self.focus {
+                Focus::AutosaveInterval => {
+                    self.autosave_interval_ms =
+                        adjust_interval(self.autosave_interval_ms, direction);
+                    self.invalidate();
+                }
+                Focus::HistoryLimit => {
+                    self.history_limit = adjust_history_limit(self.history_limit, direction);
+                    self.invalidate();
+                }
+                _ => {}
+            }
+            return SettingsKeyAction::None;
+        }
         if vk == u32::from(VK_SPACE.0) {
             match self.focus {
                 Focus::Info => self.toggle_about(),
@@ -1328,6 +1627,10 @@ impl SettingsWindow {
                 Focus::Back => self.set_about(false),
                 Focus::Autostart => {
                     self.autostart_enabled = !self.autostart_enabled;
+                    self.invalidate();
+                }
+                Focus::StartMinimized => {
+                    self.start_minimized_enabled = !self.start_minimized_enabled;
                     self.invalidate();
                 }
                 Focus::PromptRestore => {
@@ -1338,6 +1641,7 @@ impl SettingsWindow {
                     self.autosave_enabled = !self.autosave_enabled;
                     self.invalidate();
                 }
+                Focus::AutosaveInterval | Focus::HistoryLimit => {}
                 Focus::DataOpen => return SettingsKeyAction::OpenDataFolder,
                 Focus::DataCopy => return SettingsKeyAction::CopyDataPath,
                 Focus::Save => return SettingsKeyAction::Save,
@@ -1440,6 +1744,61 @@ fn back_rect() -> RectF {
     }
 }
 
+fn stepper_rects(row_y: f32) -> (RectF, RectF, RectF) {
+    let button_y = row_y + (VALUE_ROW_H - STEPPER_BUTTON) / 2.0;
+    let plus_x = CARD_X + CARD_W - 16.0 - STEPPER_BUTTON;
+    let value_x = plus_x - STEPPER_GAP - STEPPER_VALUE_W;
+    let minus_x = value_x - STEPPER_GAP - STEPPER_BUTTON;
+    (
+        RectF {
+            x: minus_x,
+            y: button_y,
+            w: STEPPER_BUTTON,
+            h: STEPPER_BUTTON,
+        },
+        RectF {
+            x: value_x,
+            y: button_y,
+            w: STEPPER_VALUE_W,
+            h: STEPPER_BUTTON,
+        },
+        RectF {
+            x: plus_x,
+            y: button_y,
+            w: STEPPER_BUTTON,
+            h: STEPPER_BUTTON,
+        },
+    )
+}
+
+fn adjust_interval(current_ms: u64, direction: i64) -> u64 {
+    let current = normalize_autosave_interval_ms(current_ms);
+    let index = AUTOSAVE_INTERVAL_OPTIONS_MS
+        .iter()
+        .position(|option| *option == current)
+        .unwrap_or(0) as i64;
+    let next = (index + direction).clamp(0, AUTOSAVE_INTERVAL_OPTIONS_MS.len() as i64 - 1);
+    AUTOSAVE_INTERVAL_OPTIONS_MS[next as usize]
+}
+
+fn adjust_history_limit(current: usize, delta: i64) -> usize {
+    let next = (current as i64 + delta).clamp(MIN_SNAPSHOT_LIMIT as i64, MAX_SNAPSHOT_LIMIT as i64);
+    next as usize
+}
+
+fn format_interval(ms: u64) -> String {
+    if ms >= 120_000 && ms % 60_000 == 0 {
+        return format!("{} min", ms / 60_000);
+    }
+    if ms % 1000 == 0 {
+        return format!("{} s", ms / 1000);
+    }
+    let seconds = ms as f64 / 1000.0;
+    let text = format!("{seconds:.2}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed} s")
+}
+
 fn hit_test(x: i32, y: i32, scale: f32, about: bool) -> Option<Hit> {
     let scale = scale.max(0.5);
     let px = x as f32 / scale;
@@ -1471,6 +1830,16 @@ fn hit_test(x: i32, y: i32, scale: f32, about: bool) -> Option<Hit> {
     }
     if (RectF {
         x: CARD_X,
+        y: START_MINIMIZED_Y,
+        w: CARD_W,
+        h: CARD_H,
+    })
+    .contains(px, py)
+    {
+        return Some(Hit::StartMinimized);
+    }
+    if (RectF {
+        x: CARD_X,
         y: PROMPT_RESTORE_Y,
         w: CARD_W,
         h: CARD_H,
@@ -1488,6 +1857,20 @@ fn hit_test(x: i32, y: i32, scale: f32, about: bool) -> Option<Hit> {
     .contains(px, py)
     {
         return Some(Hit::Autosave);
+    }
+    let (interval_minus, _, interval_plus) = stepper_rects(INTERVAL_Y);
+    if interval_minus.contains(px, py) {
+        return Some(Hit::IntervalDecrease);
+    }
+    if interval_plus.contains(px, py) {
+        return Some(Hit::IntervalIncrease);
+    }
+    let (history_minus, _, history_plus) = stepper_rects(HISTORY_Y);
+    if history_minus.contains(px, py) {
+        return Some(Hit::HistoryDecrease);
+    }
+    if history_plus.contains(px, py) {
+        return Some(Hit::HistoryIncrease);
     }
     if data_open_rect().contains(px, py) {
         return Some(Hit::DataOpen);
@@ -1964,8 +2347,11 @@ mod tests {
     fn focus_cycles_through_controls_in_both_directions() {
         let mut focus = Focus::Autostart;
         for expected in [
+            Focus::StartMinimized,
             Focus::PromptRestore,
             Focus::Autosave,
+            Focus::AutosaveInterval,
+            Focus::HistoryLimit,
             Focus::DataOpen,
             Focus::DataCopy,
             Focus::Save,
@@ -1982,8 +2368,11 @@ mod tests {
             Focus::Save,
             Focus::DataCopy,
             Focus::DataOpen,
+            Focus::HistoryLimit,
+            Focus::AutosaveInterval,
             Focus::Autosave,
             Focus::PromptRestore,
+            Focus::StartMinimized,
             Focus::Autostart,
         ] {
             focus = focus.next(true, false);
@@ -2011,16 +2400,47 @@ mod tests {
                     false,
                 )
             };
-            assert_eq!(at(100.0, 140.0), Some(Hit::Autostart));
-            assert_eq!(at(100.0, 255.0), Some(Hit::PromptRestore));
-            assert_eq!(at(100.0, 370.0), Some(Hit::Autosave));
-            assert_eq!(at(100.0, 470.0), None);
-            assert_eq!(at(400.0, 513.0), None);
-            assert_eq!(at(102.0, 513.0), Some(Hit::DataOpen));
-            assert_eq!(at(228.0, 513.0), Some(Hit::DataCopy));
-            assert_eq!(at(168.0, 513.0), None);
-            assert_eq!(at(362.0, 588.0), Some(Hit::Cancel));
-            assert_eq!(at(468.0, 588.0), Some(Hit::Save));
+            assert_eq!(at(100.0, 120.0), Some(Hit::Autostart));
+            assert_eq!(at(100.0, 190.0), Some(Hit::StartMinimized));
+            assert_eq!(at(100.0, 260.0), Some(Hit::PromptRestore));
+            assert_eq!(at(100.0, 360.0), Some(Hit::Autosave));
+            assert_eq!(at(100.0, 420.0), None);
+            let (interval_minus, _, interval_plus) = stepper_rects(INTERVAL_Y);
+            assert_eq!(
+                at(
+                    interval_minus.x + interval_minus.w / 2.0,
+                    interval_minus.y + interval_minus.h / 2.0
+                ),
+                Some(Hit::IntervalDecrease)
+            );
+            assert_eq!(
+                at(
+                    interval_plus.x + interval_plus.w / 2.0,
+                    interval_plus.y + interval_plus.h / 2.0
+                ),
+                Some(Hit::IntervalIncrease)
+            );
+            let (history_minus, _, history_plus) = stepper_rects(HISTORY_Y);
+            assert_eq!(
+                at(
+                    history_minus.x + history_minus.w / 2.0,
+                    history_minus.y + history_minus.h / 2.0
+                ),
+                Some(Hit::HistoryDecrease)
+            );
+            assert_eq!(
+                at(
+                    history_plus.x + history_plus.w / 2.0,
+                    history_plus.y + history_plus.h / 2.0
+                ),
+                Some(Hit::HistoryIncrease)
+            );
+            assert_eq!(at(400.0, 581.0), None);
+            assert_eq!(at(102.0, 581.0), Some(Hit::DataOpen));
+            assert_eq!(at(228.0, 581.0), Some(Hit::DataCopy));
+            assert_eq!(at(168.0, 581.0), None);
+            assert_eq!(at(362.0, 642.0), Some(Hit::Cancel));
+            assert_eq!(at(468.0, 642.0), Some(Hit::Save));
             assert_eq!(at(464.0, 34.0), Some(Hit::Info));
             assert_eq!(at(504.0, 34.0), Some(Hit::Close));
             assert_eq!(at(10.0, 10.0), None);
@@ -2041,20 +2461,41 @@ mod tests {
             assert_eq!(at(464.0, 34.0), Some(Hit::Info));
             assert_eq!(at(504.0, 34.0), Some(Hit::Close));
             assert_eq!(at(400.0, 265.0), Some(Hit::Repo));
-            assert_eq!(at(420.0, 588.0), Some(Hit::Back));
-            assert_eq!(at(340.0, 588.0), None);
-            assert_eq!(at(168.0, 513.0), None);
-            assert_eq!(at(100.0, 140.0), None);
-            assert_eq!(at(100.0, 255.0), None);
-            assert_eq!(at(100.0, 370.0), None);
+            assert_eq!(at(420.0, 642.0), Some(Hit::Back));
+            assert_eq!(at(340.0, 642.0), None);
+            assert_eq!(at(168.0, 581.0), None);
+            assert_eq!(at(100.0, 120.0), None);
+            assert_eq!(at(100.0, 190.0), None);
+            assert_eq!(at(100.0, 260.0), None);
+            assert_eq!(at(100.0, 360.0), None);
+            let (interval_minus, _, _) = stepper_rects(INTERVAL_Y);
+            assert_eq!(
+                at(
+                    interval_minus.x + interval_minus.w / 2.0,
+                    interval_minus.y + interval_minus.h / 2.0
+                ),
+                None
+            );
         }
     }
 
     #[test]
     fn creates_hit_tests_and_destroys_the_settings_window() {
-        let window =
-            SettingsWindow::create_with(true, true, r"C:\data".to_owned(), std::ptr::null_mut())
-                .expect("settings window");
+        let window = SettingsWindow::create_with(
+            true,
+            true,
+            true,
+            30_000,
+            5,
+            r"C:\data".to_owned(),
+            std::ptr::null_mut(),
+        )
+        .expect("settings window");
+        assert!(window.start_minimized_checked());
+        assert!(window.prompt_restore_checked());
+        assert!(window.autosave_checked());
+        assert_eq!(window.autosave_interval_ms(), 30_000);
+        assert_eq!(window.history_limit(), 5);
         let hwnd = window.hwnd;
         assert!(unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool());
 
@@ -2075,5 +2516,27 @@ mod tests {
         assert!(
             !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
         );
+    }
+
+    #[test]
+    fn steppers_clamp_values_and_format_the_interval() {
+        assert_eq!(adjust_interval(30_000, 1), 60_000);
+        assert_eq!(adjust_interval(30_000, -1), 10_000);
+        assert_eq!(adjust_interval(16_000, 1), 30_000);
+        assert_eq!(adjust_interval(10_000, -1), 10_000);
+        assert_eq!(adjust_interval(300_000, 1), 300_000);
+        assert_eq!(adjust_history_limit(5, -1), 4);
+        assert_eq!(
+            adjust_history_limit(MIN_SNAPSHOT_LIMIT, -1),
+            MIN_SNAPSHOT_LIMIT
+        );
+        assert_eq!(
+            adjust_history_limit(MAX_SNAPSHOT_LIMIT, 1),
+            MAX_SNAPSHOT_LIMIT
+        );
+        assert_eq!(format_interval(10_000), "10 s");
+        assert_eq!(format_interval(30_000), "30 s");
+        assert_eq!(format_interval(60_000), "60 s");
+        assert_eq!(format_interval(300_000), "5 min");
     }
 }

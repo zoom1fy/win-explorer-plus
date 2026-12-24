@@ -4,14 +4,29 @@ use wxp_core::StoreError;
 use crate::Paths;
 use crate::atomic::quarantine;
 use crate::json::{read_json, write_json};
+use crate::session::SESSION_HISTORY_LIMIT;
 
 /// Version of the settings format.
 pub const SETTINGS_SCHEMA: u32 = 1;
 
-/// Lower bound for the autosave poll interval; protects against a busy loop.
-pub const MIN_POLL_INTERVAL_MS: u64 = 250;
-/// Upper bound for configurable intervals (one minute).
-pub const MAX_INTERVAL_MS: u64 = 60_000;
+/// Preset choices for the autosave poll interval: 10 s, 30 s, 60 s and 5 min.
+pub const AUTOSAVE_INTERVAL_OPTIONS_MS: [u64; 4] = [10_000, 30_000, 60_000, 300_000];
+/// Fastest allowed autosave poll interval (10 seconds).
+pub const MIN_POLL_INTERVAL_MS: u64 = AUTOSAVE_INTERVAL_OPTIONS_MS[0];
+/// Upper bound for configurable intervals (five minutes).
+pub const MAX_INTERVAL_MS: u64 = AUTOSAVE_INTERVAL_OPTIONS_MS[3];
+/// Snaps an arbitrary poll interval to the nearest preset choice.
+pub fn normalize_autosave_interval_ms(value: u64) -> u64 {
+    AUTOSAVE_INTERVAL_OPTIONS_MS
+        .iter()
+        .copied()
+        .min_by_key(|option| option.abs_diff(value))
+        .unwrap_or(MIN_POLL_INTERVAL_MS)
+}
+/// Minimum number of session snapshots kept in `sessions/`.
+pub const MIN_SNAPSHOT_LIMIT: usize = 1;
+/// Maximum number of session snapshots kept in `sessions/`.
+pub const MAX_SNAPSHOT_LIMIT: usize = 20;
 
 /// Application settings stored in `<data dir>/settings.json`.
 ///
@@ -44,14 +59,17 @@ pub struct AutosaveSettings {
     pub poll_interval_ms: u64,
     /// How long the window set must stay unchanged before saving (milliseconds).
     pub debounce_ms: u64,
+    /// How many recent snapshots are kept in `sessions/`.
+    pub history_limit: usize,
 }
 
 impl Default for AutosaveSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            poll_interval_ms: 1000,
+            poll_interval_ms: 30_000,
             debounce_ms: 500,
+            history_limit: SESSION_HISTORY_LIMIT,
         }
     }
 }
@@ -61,12 +79,15 @@ impl Default for AutosaveSettings {
 pub struct StartupSettings {
     /// After a reboot, ask before restoring the session saved in the previous boot.
     pub prompt_restore: bool,
+    /// Start in the tray without opening the settings window.
+    pub start_minimized: bool,
 }
 
 impl Default for StartupSettings {
     fn default() -> Self {
         Self {
             prompt_restore: true,
+            start_minimized: true,
         }
     }
 }
@@ -78,11 +99,12 @@ impl Settings {
             schema: SETTINGS_SCHEMA,
             autosave: AutosaveSettings {
                 enabled: self.autosave.enabled,
-                poll_interval_ms: self
-                    .autosave
-                    .poll_interval_ms
-                    .clamp(MIN_POLL_INTERVAL_MS, MAX_INTERVAL_MS),
+                poll_interval_ms: normalize_autosave_interval_ms(self.autosave.poll_interval_ms),
                 debounce_ms: self.autosave.debounce_ms.min(MAX_INTERVAL_MS),
+                history_limit: self
+                    .autosave
+                    .history_limit
+                    .clamp(MIN_SNAPSHOT_LIMIT, MAX_SNAPSHOT_LIMIT),
             },
             startup: self.startup,
         }
@@ -147,10 +169,12 @@ mod tests {
 
         let settings = load_settings(&paths).expect("load");
         assert_eq!(settings, Settings::default());
-        assert_eq!(settings.autosave.poll_interval_ms, 1000);
+        assert_eq!(settings.autosave.poll_interval_ms, 30_000);
         assert_eq!(settings.autosave.debounce_ms, 500);
+        assert_eq!(settings.autosave.history_limit, SESSION_HISTORY_LIMIT);
         assert!(settings.autosave.enabled);
         assert!(settings.startup.prompt_restore);
+        assert!(settings.startup.start_minimized);
         assert!(paths.settings_file().exists());
     }
 
@@ -160,7 +184,10 @@ mod tests {
         let paths = paths(&dir);
         let mut settings = load_settings(&paths).expect("load");
         settings.autosave.enabled = false;
+        settings.autosave.poll_interval_ms = 60_000;
+        settings.autosave.history_limit = 8;
         settings.startup.prompt_restore = false;
+        settings.startup.start_minimized = false;
 
         let saved = save_settings(&paths, &settings).expect("save");
         assert_eq!(saved, settings);
@@ -180,9 +207,11 @@ mod tests {
         let settings = load_settings(&paths).expect("load");
         assert_eq!(settings.schema, SETTINGS_SCHEMA);
         assert!(!settings.autosave.enabled);
-        assert_eq!(settings.autosave.poll_interval_ms, 1000);
+        assert_eq!(settings.autosave.poll_interval_ms, 30_000);
         assert_eq!(settings.autosave.debounce_ms, 500);
+        assert_eq!(settings.autosave.history_limit, SESSION_HISTORY_LIMIT);
         assert!(settings.startup.prompt_restore);
+        assert!(settings.startup.start_minimized);
     }
 
     #[test]
@@ -225,11 +254,32 @@ mod tests {
         let mut settings = Settings::default();
         settings.autosave.poll_interval_ms = 1;
         settings.autosave.debounce_ms = 999_999;
+        settings.autosave.history_limit = 999;
 
         let saved =
             save_settings(&paths(&tempfile::tempdir().expect("tempdir")), &settings).expect("save");
         assert_eq!(saved.autosave.poll_interval_ms, MIN_POLL_INTERVAL_MS);
         assert_eq!(saved.autosave.debounce_ms, MAX_INTERVAL_MS);
+        assert_eq!(saved.autosave.history_limit, MAX_SNAPSHOT_LIMIT);
+
+        settings.autosave.history_limit = 0;
+        settings.autosave.poll_interval_ms = 999_999;
+        let saved =
+            save_settings(&paths(&tempfile::tempdir().expect("tempdir")), &settings).expect("save");
+        assert_eq!(saved.autosave.history_limit, MIN_SNAPSHOT_LIMIT);
+        assert_eq!(saved.autosave.poll_interval_ms, MAX_INTERVAL_MS);
+    }
+
+    #[test]
+    fn normalizes_poll_interval_to_the_preset_choices() {
+        for option in AUTOSAVE_INTERVAL_OPTIONS_MS {
+            assert_eq!(normalize_autosave_interval_ms(option), option);
+        }
+        assert_eq!(normalize_autosave_interval_ms(0), 10_000);
+        assert_eq!(normalize_autosave_interval_ms(1_000), 10_000);
+        assert_eq!(normalize_autosave_interval_ms(25_000), 30_000);
+        assert_eq!(normalize_autosave_interval_ms(90_000), 60_000);
+        assert_eq!(normalize_autosave_interval_ms(1_000_000), 300_000);
     }
 
     #[test]

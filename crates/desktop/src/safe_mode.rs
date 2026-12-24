@@ -24,11 +24,6 @@ where
         || env.as_deref().is_some_and(env_enabled)
 }
 
-/// Reads safe mode from the current process arguments and environment.
-pub fn from_process() -> bool {
-    requested(std::env::args_os().skip(1), std::env::var_os(ENV_VAR))
-}
-
 fn env_enabled(value: &OsStr) -> bool {
     let Some(value) = value.to_str() else {
         return false;

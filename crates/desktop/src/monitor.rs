@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -9,7 +9,7 @@ use wxp_core::{
     AutosaveDecision, AutosaveTracker, SessionService, SessionSnapshot, SessionSource, SessionStore,
 };
 use wxp_explorer::ExplorerClient;
-use wxp_store::{FileSessionStore, Paths, Settings};
+use wxp_store::{FileSessionStore, MAX_INTERVAL_MS, MIN_POLL_INTERVAL_MS, Paths, Settings};
 
 use crate::messages::WM_APP_PALETTE_REFRESH;
 use crate::status::set_status;
@@ -24,6 +24,8 @@ pub struct MonitorContext {
     pub settings: Settings,
     pub last_session: Option<SessionSnapshot>,
     pub autosave_enabled: Arc<AtomicBool>,
+    pub autosave_interval_ms: Arc<AtomicU64>,
+    pub session_history_limit: Arc<AtomicUsize>,
     pub busy: Arc<AtomicBool>,
     pub resync: Arc<AtomicBool>,
     pub status: Arc<Mutex<String>>,
@@ -68,7 +70,6 @@ impl Drop for MonitorHandle {
 }
 
 fn run(context: MonitorContext, shutdown: Arc<AtomicBool>) {
-    let poll_interval = Duration::from_millis(context.settings.autosave.poll_interval_ms);
     let debounce = Duration::from_millis(context.settings.autosave.debounce_ms);
     let store = FileSessionStore::new(context.paths.clone());
     let service = SessionService::new(context.client.as_ref(), &store);
@@ -78,6 +79,11 @@ fn run(context: MonitorContext, shutdown: Arc<AtomicBool>) {
     let _ = refresh_index(context.client.as_ref(), &context.tab_index);
 
     loop {
+        let poll_ms = context
+            .autosave_interval_ms
+            .load(Ordering::SeqCst)
+            .clamp(MIN_POLL_INTERVAL_MS, MAX_INTERVAL_MS);
+        let poll_interval = Duration::from_millis(poll_ms);
         if !sleep_interruptible(poll_interval, &shutdown) {
             return;
         }
@@ -133,6 +139,8 @@ fn run(context: MonitorContext, shutdown: Arc<AtomicBool>) {
         set_status(&context.status, context.hwnd, &tooltip);
 
         if tracker.observe(&snapshot, Instant::now()) == AutosaveDecision::Save {
+            let history_limit = context.session_history_limit.load(Ordering::SeqCst);
+            let store = FileSessionStore::with_history_limit(context.paths.clone(), history_limit);
             match store.save(&snapshot) {
                 Ok(()) => tracing::info!(
                     windows = snapshot.windows.len(),

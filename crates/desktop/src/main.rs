@@ -104,6 +104,10 @@ fn run() -> anyhow::Result<()> {
     }
 
     let settings = wxp_store::load_settings(&paths)?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let background = autostart::background_requested(args.iter().cloned());
+    let show_settings_on_start = !background && !settings.startup.start_minimized;
+    let safe_mode = safe_mode::requested(args, std::env::var_os(safe_mode::ENV_VAR));
 
     // Hidden top-level window that owns the tray icon and receives callbacks.
     // SAFETY: GetModuleHandleW(NULL) returns this executable's module handle.
@@ -150,20 +154,22 @@ fn run() -> anyhow::Result<()> {
     }
     .context("CreateWindowExW(tray)")?;
 
-    let app = app::App::new(
+    let mut app = Box::new(app::App::new(
         hwnd,
         paths,
         settings,
         show_settings_message,
-        safe_mode::from_process(),
-    )?;
-    let mut app = Box::new(app);
+        safe_mode,
+    )?);
     let app_ptr: *mut app::App = &mut *app;
     // SAFETY: stores the boxed App pointer in the window; it outlives the message loop.
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
     }
     app.start(app_ptr);
+    if show_settings_on_start {
+        app.open_settings();
+    }
     // Ask about restoring the previous boot's session once the loop is running.
     // SAFETY: posting to our own window; handled by tray_wnd_proc.
     let _ = unsafe {

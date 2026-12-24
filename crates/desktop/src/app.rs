@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -251,6 +251,8 @@ pub struct App {
     client: Arc<ExplorerClient>,
     busy: Arc<AtomicBool>,
     autosave_enabled: Arc<AtomicBool>,
+    autosave_interval_ms: Arc<AtomicU64>,
+    session_history_limit: Arc<AtomicUsize>,
     resync: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
     show_settings_message: u32,
@@ -281,6 +283,8 @@ impl App {
         let tray = Tray::new(hwnd)?;
         let busy = Arc::new(AtomicBool::new(false));
         let autosave_enabled = Arc::new(AtomicBool::new(settings.autosave.enabled));
+        let autosave_interval_ms = Arc::new(AtomicU64::new(settings.autosave.poll_interval_ms));
+        let session_history_limit = Arc::new(AtomicUsize::new(settings.autosave.history_limit));
         let resync = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(APP_TITLE.to_owned()));
 
@@ -291,6 +295,8 @@ impl App {
             client,
             busy,
             autosave_enabled,
+            autosave_interval_ms,
+            session_history_limit,
             resync,
             status,
             show_settings_message,
@@ -373,6 +379,8 @@ impl App {
             settings: self.settings.clone(),
             last_session,
             autosave_enabled: Arc::clone(&self.autosave_enabled),
+            autosave_interval_ms: Arc::clone(&self.autosave_interval_ms),
+            session_history_limit: Arc::clone(&self.session_history_limit),
             busy: Arc::clone(&self.busy),
             resync: Arc::clone(&self.resync),
             status: Arc::clone(&self.status),
@@ -831,12 +839,13 @@ impl App {
         let paths = self.paths.clone();
         let status = Arc::clone(&self.status);
         let resync = Arc::clone(&self.resync);
+        let history_limit = self.settings.autosave.history_limit;
         let hwnd = self.hwnd_raw();
 
         set_status(&status, hwnd, "Saving session…");
         thread::spawn(move || {
             let _guard = guard;
-            let store = FileSessionStore::new(paths);
+            let store = FileSessionStore::with_history_limit(paths, history_limit);
             let service = SessionService::new(client.as_ref(), &store);
             let (text, warning) = match service.capture(SessionSource::Manual) {
                 Ok(snapshot) => {
@@ -1507,10 +1516,16 @@ impl App {
             return;
         };
         let autostart_wanted = window.autostart_checked();
+        let start_minimized_wanted = window.start_minimized_checked();
         let prompt_restore_wanted = window.prompt_restore_checked();
         let autosave_wanted = window.autosave_checked();
+        let autosave_interval_wanted = window.autosave_interval_ms();
+        let history_limit_wanted = window.history_limit();
 
-        if autostart_wanted != autostart::is_enabled() {
+        let autostart_changed = autostart_wanted != autostart::is_enabled();
+        let startup_command_changed =
+            autostart_wanted && start_minimized_wanted != self.settings.startup.start_minimized;
+        if autostart_changed || startup_command_changed {
             let executable = match std::env::current_exe() {
                 Ok(executable) => executable,
                 Err(error) => {
@@ -1520,7 +1535,9 @@ impl App {
                     return;
                 }
             };
-            if let Err(error) = autostart::set_enabled(autostart_wanted, &executable) {
+            if let Err(error) =
+                autostart::set_enabled(autostart_wanted, &executable, start_minimized_wanted)
+            {
                 self.show_error_dialog(&format!("Cannot update autostart: {error}"));
                 return;
             }
@@ -1528,11 +1545,18 @@ impl App {
 
         let mut settings = self.settings.clone();
         settings.startup.prompt_restore = prompt_restore_wanted;
+        settings.startup.start_minimized = start_minimized_wanted;
         settings.autosave.enabled = autosave_wanted;
+        settings.autosave.poll_interval_ms = autosave_interval_wanted;
+        settings.autosave.history_limit = history_limit_wanted;
         match wxp_store::save_settings(&self.paths, &settings) {
             Ok(saved) => {
                 self.autosave_enabled
                     .store(saved.autosave.enabled, Ordering::SeqCst);
+                self.autosave_interval_ms
+                    .store(saved.autosave.poll_interval_ms, Ordering::SeqCst);
+                self.session_history_limit
+                    .store(saved.autosave.history_limit, Ordering::SeqCst);
                 self.settings = saved;
                 self.close_settings_window();
             }

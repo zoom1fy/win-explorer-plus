@@ -12,7 +12,7 @@ use crate::Paths;
 use crate::atomic::{read_optional, remove_file_and_backup};
 use crate::json::{read_json, write_json};
 
-/// Number of recent snapshots kept in `<data dir>/sessions`.
+/// Default number of recent snapshots kept in `<data dir>/sessions`.
 pub const SESSION_HISTORY_LIMIT: usize = 5;
 
 static HISTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -27,15 +27,28 @@ pub struct SessionHistoryEntry {
 }
 
 /// File-backed session store: `<data dir>/session.json` plus a ring of the
-/// last [`SESSION_HISTORY_LIMIT`] snapshots under `<data dir>/sessions/`.
+/// last `history_limit` snapshots under `<data dir>/sessions/`.
 #[derive(Clone, Debug)]
 pub struct FileSessionStore {
     paths: Paths,
+    history_limit: usize,
 }
 
 impl FileSessionStore {
+    /// Uses the default [`SESSION_HISTORY_LIMIT`] snapshots.
     pub fn new(paths: Paths) -> Self {
-        Self { paths }
+        Self {
+            paths,
+            history_limit: SESSION_HISTORY_LIMIT,
+        }
+    }
+
+    /// Keeps at most `history_limit` recent snapshots in `sessions/`.
+    pub fn with_history_limit(paths: Paths, history_limit: usize) -> Self {
+        Self {
+            paths,
+            history_limit: history_limit.max(1),
+        }
     }
 
     /// Snapshots recorded in `<data dir>/sessions`, newest first.
@@ -83,7 +96,7 @@ impl FileSessionStore {
 
     fn prune_history(&self, directory: &Path) -> Result<(), StoreError> {
         let mut files = history_files(directory)?;
-        let excess = files.len().saturating_sub(SESSION_HISTORY_LIMIT);
+        let excess = files.len().saturating_sub(self.history_limit);
         for path in files.drain(..excess) {
             remove_file_and_backup(&path, "prune session history")?;
         }
@@ -282,6 +295,27 @@ mod tests {
         assert_eq!(history[0].tabs, 7);
         assert_eq!(history[0].windows, 1);
         assert!(history.iter().all(|entry| entry.file.exists()));
+    }
+
+    #[test]
+    fn respects_a_custom_history_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FileSessionStore::with_history_limit(Paths::at(dir.path()), 2);
+        for captured_at in 1..=5 {
+            store
+                .save(&snapshot_with(captured_at, captured_at as usize))
+                .expect("save");
+        }
+
+        let history = store.history().expect("history");
+        let stamps: Vec<i64> = history.iter().map(|entry| entry.captured_at).collect();
+        assert_eq!(stamps, vec![5, 4]);
+        assert_eq!(
+            fs::read_dir(dir.path().join("sessions"))
+                .expect("dir")
+                .count(),
+            2
+        );
     }
 
     #[test]

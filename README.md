@@ -23,15 +23,18 @@ UI Automation APIs, then restores them on demand.
 - **Tray app** — stays in the notification area, can start with Windows, and
   opens its settings window on left click.
 - **Autosave** — tracks open Explorer windows and tabs in the background and
-  keeps the last five session snapshots.
+  keeps a configurable ring of recent session snapshots (5 by default).
 - **Restore after reboot** — asks whether to restore the previous session when
   Windows starts, and never restores without confirmation. The setting can be
   toggled in the settings window, alongside autostart and autosave.
 - **Restore progress** — a small non-activating toast in the bottom-right corner
   shows the current restore step and progress bar, then the final result, and
   hides itself automatically without stealing focus.
-- **Settings window** — toggle autostart, restore prompt and autosave; the Data
-  folder card can open the data folder or copy its path to the clipboard.
+- **Settings window** — toggle autostart, minimized startup, autosave and the
+  restore prompt; pick the autosave interval (10 s, 30 s, 60 s or 5 min) with
+  the `-` / `+` stepper (or Left/Right when focused), and adjust the snapshot
+  history limit the same way. The Data folder card can open the data folder or
+  copy its path to the clipboard.
 - **Presets** — save an Explorer window with all its tabs as a preset and
   restore, rename or delete presets from the tray menu or the palette. With one
   window open it is saved directly; with several windows a picker lists them

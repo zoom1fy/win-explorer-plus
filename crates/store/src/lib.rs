@@ -31,6 +31,7 @@ pub use paths::Paths;
 pub use presets::FilePresetStore;
 pub use session::{FileSessionStore, SESSION_HISTORY_LIMIT, SessionHistoryEntry};
 pub use settings::{
-    AutosaveSettings, MAX_INTERVAL_MS, MIN_POLL_INTERVAL_MS, SETTINGS_SCHEMA, Settings,
-    StartupSettings, load_settings, save_settings,
+    AUTOSAVE_INTERVAL_OPTIONS_MS, AutosaveSettings, MAX_INTERVAL_MS, MAX_SNAPSHOT_LIMIT,
+    MIN_POLL_INTERVAL_MS, MIN_SNAPSHOT_LIMIT, SETTINGS_SCHEMA, Settings, StartupSettings,
+    load_settings, normalize_autosave_interval_ms, save_settings,
 };
