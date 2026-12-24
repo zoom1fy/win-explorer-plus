@@ -54,6 +54,9 @@ UI Automation APIs, then restores them on demand.
   or Reset alias restores the folder name, `Esc` cancels).
 - **Hover tooltip** — shows the full alias or truncated tab title after hovering
   over a tab.
+- **Overlay safe mode** — launch `wxp-desktop.exe --safe-mode` or set
+  `WXP_SAFE_MODE=1` to disable the tab strip overlay and hover tooltip if they
+  misbehave; the tray, palette, sessions and presets keep working.
 - **Custom UI** — palette, settings window and confirmation dialogs are native
   Direct2D/DirectWrite windows with dark/light theme and DPI scaling.
 

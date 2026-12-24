@@ -36,6 +36,7 @@ mod overlay_menu;
 mod overlay_menu_view;
 mod palette;
 mod restore_progress;
+mod safe_mode;
 mod settings_window;
 mod status;
 mod tab_colors;
@@ -149,7 +150,14 @@ fn run() -> anyhow::Result<()> {
     }
     .context("CreateWindowExW(tray)")?;
 
-    let mut app = Box::new(app::App::new(hwnd, paths, settings, show_settings_message)?);
+    let app = app::App::new(
+        hwnd,
+        paths,
+        settings,
+        show_settings_message,
+        safe_mode::from_process(),
+    )?;
+    let mut app = Box::new(app);
     let app_ptr: *mut app::App = &mut *app;
     // SAFETY: stores the boxed App pointer in the window; it outlives the message loop.
     unsafe {

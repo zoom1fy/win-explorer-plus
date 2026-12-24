@@ -266,6 +266,7 @@ pub struct App {
     palette_open: Arc<AtomicBool>,
     overlay_active: Arc<AtomicBool>,
     hotkey_registered: bool,
+    safe_mode: bool,
 }
 
 impl App {
@@ -274,6 +275,7 @@ impl App {
         paths: Paths,
         settings: Settings,
         show_settings_message: u32,
+        safe_mode: bool,
     ) -> anyhow::Result<Self> {
         let client = Arc::new(ExplorerClient::start()?);
         let tray = Tray::new(hwnd)?;
@@ -304,6 +306,7 @@ impl App {
             palette_open: Arc::new(AtomicBool::new(false)),
             overlay_active: Arc::new(AtomicBool::new(false)),
             hotkey_registered: false,
+            safe_mode,
         })
     }
 
@@ -378,21 +381,26 @@ impl App {
             overlay_active: Arc::clone(&self.overlay_active),
             palette_hwnd,
         }));
-        let overlay_hover: OverlayHoverRegistry =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
-        self.alias_tooltip = Some(AliasTooltipHandle::start(
-            Arc::clone(&self.client),
-            Arc::clone(&self.tab_index),
-            Arc::clone(&self.palette_open),
-            Arc::clone(&overlay_hover),
-        ));
-        self.tab_overlay = Some(TabOverlayHandle::start(
-            Arc::clone(&self.client),
-            Arc::clone(&self.tab_index),
-            self.paths.clone(),
-            Arc::clone(&self.overlay_active),
-            overlay_hover,
-        ));
+        if self.safe_mode {
+            tracing::warn!("safe mode enabled: tab overlay and hover tooltip are disabled");
+            self.overlay_active.store(false, Ordering::SeqCst);
+        } else {
+            let overlay_hover: OverlayHoverRegistry =
+                Arc::new(Mutex::new(std::collections::HashMap::new()));
+            self.alias_tooltip = Some(AliasTooltipHandle::start(
+                Arc::clone(&self.client),
+                Arc::clone(&self.tab_index),
+                Arc::clone(&self.palette_open),
+                Arc::clone(&overlay_hover),
+            ));
+            self.tab_overlay = Some(TabOverlayHandle::start(
+                Arc::clone(&self.client),
+                Arc::clone(&self.tab_index),
+                self.paths.clone(),
+                Arc::clone(&self.overlay_active),
+                overlay_hover,
+            ));
+        }
     }
 
     /// Stops background threads and removes the tray icon; called on WM_CLOSE
