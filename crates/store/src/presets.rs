@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
-use wxp_core::{Preset, PresetMeta, PresetStore, StoreError};
+use wxp_core::{DomainError, Preset, PresetMeta, PresetStore, SCHEMA_VERSION, StoreError};
 
 use crate::Paths;
 use crate::atomic::{quarantine, read_optional, remove_file_and_backup};
@@ -42,6 +42,7 @@ impl FilePresetStore {
 enum PresetRead {
     Missing,
     Valid(Preset),
+    SchemaTooNew { found: u32, supported: u32 },
     Invalid { message: String },
 }
 
@@ -49,7 +50,7 @@ fn read_preset(path: &Path) -> Result<PresetRead, StoreError> {
     let Some(bytes) = read_optional(path)? else {
         return Ok(PresetRead::Missing);
     };
-    let preset = match serde_json::from_slice::<Preset>(&bytes) {
+    let mut preset = match serde_json::from_slice::<Preset>(&bytes) {
         Ok(preset) => preset,
         Err(error) => {
             return Ok(PresetRead::Invalid {
@@ -58,7 +59,13 @@ fn read_preset(path: &Path) -> Result<PresetRead, StoreError> {
         }
     };
     match preset.validate() {
-        Ok(()) => Ok(PresetRead::Valid(preset)),
+        Ok(()) => {
+            preset.schema = SCHEMA_VERSION;
+            Ok(PresetRead::Valid(preset))
+        }
+        Err(DomainError::SchemaTooNew { found, supported }) => {
+            Ok(PresetRead::SchemaTooNew { found, supported })
+        }
         Err(error) => Ok(PresetRead::Invalid {
             message: error.to_string(),
         }),
@@ -84,6 +91,9 @@ impl PresetStore for FilePresetStore {
             match read_preset(&path)? {
                 PresetRead::Valid(preset) => metas.push(preset.meta()),
                 PresetRead::Missing => {}
+                PresetRead::SchemaTooNew { found, supported } => {
+                    return Err(StoreError::SchemaTooNew { found, supported });
+                }
                 PresetRead::Invalid { message } => {
                     self.quarantine_invalid(&path, &message)?;
                 }
@@ -104,6 +114,9 @@ impl PresetStore for FilePresetStore {
         match read_preset(&path)? {
             PresetRead::Valid(preset) => Ok(Some(preset)),
             PresetRead::Missing => Ok(None),
+            PresetRead::SchemaTooNew { found, supported } => {
+                Err(StoreError::SchemaTooNew { found, supported })
+            }
             PresetRead::Invalid { message } => {
                 self.quarantine_invalid(&path, &message)?;
                 Err(StoreError::Corrupt {
@@ -120,7 +133,9 @@ impl PresetStore for FilePresetStore {
             path: path.display().to_string(),
             message: error.to_string(),
         })?;
-        write_json(&path, preset)
+        let mut normalized = preset.clone();
+        normalized.schema = SCHEMA_VERSION;
+        write_json(&path, &normalized)
     }
 
     fn delete(&self, id: Uuid) -> Result<(), StoreError> {
@@ -236,7 +251,7 @@ mod tests {
     fn list_quarantines_presets_with_invalid_content() {
         let (dir, store) = store();
         let mut invalid = preset("Broken", 2);
-        invalid.schema = 99;
+        invalid.windows.clear();
         let path = dir
             .path()
             .join("presets")
@@ -251,6 +266,68 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn loads_and_migrates_a_legacy_preset() {
+        let (dir, store) = store();
+        let id = Uuid::from_u128(7);
+        let path = dir.path().join("presets").join(format!("{id}.json"));
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let legacy = format!(
+            r#"{{
+                "id": "{id}",
+                "name": "Legacy",
+                "created_at": 10,
+                "updated_at": 20,
+                "windows": [{{
+                    "tabs": [{{
+                        "location": {{ "kind": "path", "value": "C:\\Windows" }}
+                    }}]
+                }}]
+            }}"#
+        );
+        fs::write(&path, legacy).expect("write");
+
+        let loaded = store.load(id).expect("load").expect("some");
+        assert_eq!(loaded.schema, SCHEMA_VERSION);
+        assert_eq!(loaded.name, "Legacy");
+        let window = &loaded.windows[0];
+        assert_eq!(window.bounds, None);
+        assert_eq!(window.placement, wxp_core::Placement::Normal);
+        assert_eq!(window.active_tab, 0);
+        assert_eq!(window.tabs[0].title, "");
+        assert_eq!(window.tabs[0].alias, None);
+        assert_eq!(store.list().expect("list").len(), 1);
+
+        store.save(&loaded).expect("save");
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(written.contains(&format!("\"schema\": {SCHEMA_VERSION}")));
+    }
+
+    #[test]
+    fn reports_newer_schema_without_quarantining() {
+        let (dir, store) = store();
+        let mut newer = preset("Future", 9);
+        newer.schema = SCHEMA_VERSION + 1;
+        let path = dir
+            .path()
+            .join("presets")
+            .join(format!("{}.json", newer.id));
+        write_json(&path, &newer).expect("write");
+
+        let error = store.load(newer.id).expect_err("newer schema");
+        assert!(matches!(
+            error,
+            StoreError::SchemaTooNew { found, supported }
+                if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION
+        ));
+        assert!(path.exists());
+        assert!(!dir.path().join("corrupt").exists());
+
+        let error = store.list().expect_err("newer schema in list");
+        assert!(matches!(error, StoreError::SchemaTooNew { .. }));
+        assert!(path.exists());
     }
 
     #[test]

@@ -96,7 +96,15 @@ impl Settings {
 pub fn load_settings(paths: &Paths) -> Result<Settings, StoreError> {
     let path = paths.settings_file();
     match read_json::<Settings>(&path) {
-        Ok(Some(settings)) => Ok(settings.sanitized()),
+        Ok(Some(settings)) => {
+            if settings.schema > SETTINGS_SCHEMA {
+                return Err(StoreError::SchemaTooNew {
+                    found: settings.schema,
+                    supported: SETTINGS_SCHEMA,
+                });
+            }
+            Ok(settings.sanitized())
+        }
         Ok(None) => {
             let settings = Settings::default();
             write_json(&path, &settings)?;
@@ -165,14 +173,51 @@ mod tests {
         let paths = paths(&dir);
         std::fs::write(
             paths.settings_file(),
-            br#"{ "autosave": { "enabled": false } }"#,
+            br#"{ "future_flag": true, "autosave": { "enabled": false, "future_option": 1 } }"#,
         )
         .expect("write");
 
         let settings = load_settings(&paths).expect("load");
+        assert_eq!(settings.schema, SETTINGS_SCHEMA);
         assert!(!settings.autosave.enabled);
         assert_eq!(settings.autosave.poll_interval_ms, 1000);
+        assert_eq!(settings.autosave.debounce_ms, 500);
         assert!(settings.startup.prompt_restore);
+    }
+
+    #[test]
+    fn legacy_settings_are_rewritten_with_current_schema_on_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths(&dir);
+        let legacy = br#"{ "autosave": { "enabled": false } }"#;
+        std::fs::write(paths.settings_file(), legacy).expect("write");
+
+        let settings = load_settings(&paths).expect("load");
+        assert_eq!(std::fs::read(paths.settings_file()).expect("read"), legacy);
+
+        save_settings(&paths, &settings).expect("save");
+        let written = std::fs::read_to_string(paths.settings_file()).expect("read");
+        assert!(written.contains(&format!("\"schema\": {SETTINGS_SCHEMA}")));
+        assert!(written.contains("\"prompt_restore\": true"));
+    }
+
+    #[test]
+    fn rejects_newer_schema_without_rewriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths(&dir);
+        let newer = br#"{ "schema": 2, "autosave": { "enabled": false } }"#;
+        std::fs::write(paths.settings_file(), newer).expect("write");
+
+        let error = load_settings(&paths).expect_err("newer schema");
+        assert!(matches!(
+            error,
+            StoreError::SchemaTooNew {
+                found: 2,
+                supported
+            } if supported == SETTINGS_SCHEMA
+        ));
+        assert_eq!(std::fs::read(paths.settings_file()).expect("read"), newer);
+        assert!(!paths.corrupt_dir().exists());
     }
 
     #[test]

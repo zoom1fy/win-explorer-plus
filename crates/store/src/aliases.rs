@@ -1,4 +1,4 @@
-use wxp_core::{AliasSnapshot, DomainError, StoreError};
+use wxp_core::{ALIAS_SCHEMA_VERSION, AliasSnapshot, DomainError, StoreError};
 
 use crate::Paths;
 use crate::json::{read_json, write_json};
@@ -20,11 +20,15 @@ impl FileAliasStore {
 
     pub fn load(&self) -> Result<Option<AliasSnapshot>, StoreError> {
         let path = self.paths.aliases_file();
-        let Some(snapshot) = read_json::<AliasSnapshot>(&path)? else {
-            return Ok(None);
+        let mut snapshot = match read_json::<AliasSnapshot>(&path)? {
+            Some(snapshot) => snapshot,
+            None => return Ok(None),
         };
         match snapshot.validate() {
-            Ok(()) => Ok(Some(snapshot)),
+            Ok(()) => {
+                snapshot.schema = ALIAS_SCHEMA_VERSION;
+                Ok(Some(snapshot))
+            }
             Err(DomainError::SchemaTooNew { found, supported }) => {
                 Err(StoreError::SchemaTooNew { found, supported })
             }
@@ -41,7 +45,9 @@ impl FileAliasStore {
             path: path.display().to_string(),
             message: error.to_string(),
         })?;
-        write_json(&path, snapshot)
+        let mut normalized = snapshot.clone();
+        normalized.schema = ALIAS_SCHEMA_VERSION;
+        write_json(&path, &normalized)
     }
 }
 
@@ -81,6 +87,32 @@ mod tests {
     fn missing_file_is_none() {
         let (_dir, store) = store();
         assert!(store.load().expect("load").is_none());
+    }
+
+    #[test]
+    fn loads_and_migrates_schema_v1_aliases() {
+        let (dir, store) = store();
+        let legacy = r#"{
+            "schema": 1,
+            "aliases": [{
+                "window": 4096,
+                "index": 0,
+                "location": { "kind": "path", "value": "C:\\Windows" },
+                "alias": "System"
+            }]
+        }"#;
+        fs::write(dir.path().join("aliases.json"), legacy).expect("write");
+
+        let loaded = store.load().expect("load").expect("some");
+        assert_eq!(loaded.schema, ALIAS_SCHEMA_VERSION);
+        assert_eq!(loaded.aliases.len(), 1);
+        assert_eq!(loaded.aliases[0].alias.as_deref(), Some("System"));
+        assert_eq!(loaded.aliases[0].color, None);
+
+        store.save(&loaded).expect("save");
+        let written = fs::read_to_string(dir.path().join("aliases.json")).expect("read");
+        let value: serde_json::Value = serde_json::from_str(&written).expect("json");
+        assert_eq!(value["schema"], ALIAS_SCHEMA_VERSION);
     }
 
     #[test]

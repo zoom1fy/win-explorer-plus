@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use wxp_core::{DomainError, SessionSnapshot, SessionStore, StoreError, UnixSeconds};
+use wxp_core::{
+    DomainError, SCHEMA_VERSION, SessionSnapshot, SessionStore, StoreError, UnixSeconds,
+};
 
 use crate::Paths;
 use crate::atomic::{read_optional, remove_file_and_backup};
@@ -92,11 +94,15 @@ impl FileSessionStore {
 impl SessionStore for FileSessionStore {
     fn load(&self) -> Result<Option<SessionSnapshot>, StoreError> {
         let path = self.paths.session_file();
-        let Some(snapshot) = read_json::<SessionSnapshot>(&path)? else {
-            return Ok(None);
+        let mut snapshot = match read_json::<SessionSnapshot>(&path)? {
+            Some(snapshot) => snapshot,
+            None => return Ok(None),
         };
         match snapshot.validate() {
-            Ok(()) => Ok(Some(snapshot)),
+            Ok(()) => {
+                snapshot.schema = SCHEMA_VERSION;
+                Ok(Some(snapshot))
+            }
             Err(DomainError::SchemaTooNew { found, supported }) => {
                 Err(StoreError::SchemaTooNew { found, supported })
             }
@@ -113,8 +119,10 @@ impl SessionStore for FileSessionStore {
             path: path.display().to_string(),
             message: error.to_string(),
         })?;
-        write_json(&path, session)?;
-        self.record_history(session)
+        let mut normalized = session.clone();
+        normalized.schema = SCHEMA_VERSION;
+        write_json(&path, &normalized)?;
+        self.record_history(&normalized)
     }
 
     fn clear(&self) -> Result<(), StoreError> {
@@ -152,7 +160,7 @@ fn history_files(directory: &Path) -> Result<Vec<PathBuf>, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wxp_core::{Location, SessionSource, TabSnapshot, WindowSnapshot};
+    use wxp_core::{Location, Placement, SessionSource, TabSnapshot, WindowSnapshot};
 
     fn snapshot_with(captured_at: UnixSeconds, tabs: usize) -> SessionSnapshot {
         let tabs = (0..tabs)
@@ -186,6 +194,35 @@ mod tests {
     fn missing_file_is_none() {
         let (_dir, store) = store();
         assert!(store.load().expect("load").is_none());
+    }
+
+    #[test]
+    fn loads_and_migrates_a_legacy_snapshot() {
+        let (dir, store) = store();
+        let legacy = r#"{
+            "captured_at": 42,
+            "windows": [{
+                "tabs": [{
+                    "location": { "kind": "path", "value": "C:\\Windows" }
+                }]
+            }]
+        }"#;
+        fs::write(dir.path().join("session.json"), legacy).expect("write");
+
+        let loaded = store.load().expect("load").expect("some");
+        assert_eq!(loaded.schema, SCHEMA_VERSION);
+        assert_eq!(loaded.source, SessionSource::Manual);
+        let window = &loaded.windows[0];
+        assert_eq!(window.bounds, None);
+        assert_eq!(window.placement, Placement::Normal);
+        assert_eq!(window.monitor, None);
+        assert_eq!(window.active_tab, 0);
+        assert_eq!(window.tabs[0].title, "");
+        assert_eq!(window.tabs[0].alias, None);
+
+        store.save(&loaded).expect("save");
+        let written = fs::read_to_string(dir.path().join("session.json")).expect("read");
+        assert!(written.contains(&format!("\"schema\": {SCHEMA_VERSION}")));
     }
 
     #[test]
