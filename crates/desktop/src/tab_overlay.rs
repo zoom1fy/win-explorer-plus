@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -47,9 +47,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteInlineObject, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -61,26 +60,29 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
-    TIMER_ALL_ACCESS, WaitForSingleObject,
+    TIMER_ALL_ACCESS,
 };
-use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GW_HWNDPREV, GWLP_HWNDPARENT, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
-    IDC_IBEAM, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW, SC_MAXIMIZE,
-    SC_RESTORE, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    CHILDID_SELF, CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, GW_HWNDPREV, GWLP_HWNDPARENT, GWLP_USERDATA,
+    GetClientRect, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
+    HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE,
+    PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE,
+    WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
 use wxp_core::{
@@ -110,9 +112,16 @@ const OVERLAY_CLASS: &str = "WxpTabOverlay";
 const OVERLAY_TITLE: &str = "WinExplorer+ Tabs";
 const ALIAS_EDITOR_CLASS: &str = "WxpTabAliasEditor";
 const ALIAS_EDITOR_TITLE: &str = "WinExplorer+ Alias";
+const WAKE_CLASS: &str = "WxpTabOverlayWake";
+const WAKE_TITLE: &str = "WinExplorer+ Overlay Wake";
+const WAKE_MESSAGE: u32 = WM_APP + 1;
+
+/// Handle of the overlay thread's hidden wake window, read by the WinEvent
+/// callback (which runs on that same thread) to post location-change wakes.
+static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const EMPTY_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MOTION_HOLD: Duration = Duration::from_millis(120);
 const SETTLE_DELAY: Duration = Duration::from_millis(70);
 const GEOMETRY_FALLBACK: Duration = Duration::from_secs(5);
@@ -2239,9 +2248,16 @@ struct OverlayApp {
     last_theme_check: Instant,
     cache_revision: u64,
     folder_icons: Option<FolderIcons>,
+    wake: bool,
 }
 
 impl OverlayApp {
+    fn note_location_change(&mut self, target_raw: isize) {
+        if self.windows.contains_key(&target_raw) {
+            self.wake = true;
+        }
+    }
+
     /// Refreshes overlay state; returns `true` while motion or animation is
     /// active so the thread should poll at the faster tick rate.
     fn update(&mut self, now: Instant) -> bool {
@@ -3678,12 +3694,75 @@ impl HiResTimer {
         // SAFETY: `handle` is our live waitable timer; `due` outlives the call.
         let armed = unsafe { SetWaitableTimer(handle, &due, 0, None, None, false) };
         if armed.is_ok() {
-            // SAFETY: waits for the timer we just armed.
-            let _ = unsafe { WaitForSingleObject(handle, u32::MAX) };
+            // SAFETY: waits for the timer we armed or for any queued window
+            // message (including WinEvent wakeups) on this thread.
+            let _ =
+                unsafe { MsgWaitForMultipleObjects(Some(&[handle]), false, u32::MAX, QS_ALLINPUT) };
         } else {
             thread::sleep(duration);
         }
     }
+}
+
+struct LocationHook {
+    hook: HWINEVENTHOOK,
+}
+
+impl LocationHook {
+    fn install() -> Option<Self> {
+        // SAFETY: installs an out-of-context hook whose callback only reads
+        // the wake-window atomic and posts a message to our own thread.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(location_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        (!hook.0.is_null()).then_some(Self { hook })
+    }
+}
+
+impl Drop for LocationHook {
+    fn drop(&mut self) {
+        // SAFETY: unhooks the live hook created in `install`.
+        let _ = unsafe { UnhookWinEvent(self.hook) };
+    }
+}
+
+unsafe extern "system" fn location_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event != EVENT_OBJECT_LOCATIONCHANGE
+        || id_object != OBJID_WINDOW.0
+        || id_child != CHILDID_SELF as i32
+    {
+        return;
+    }
+    let wake_raw = WAKE_HWND.load(Ordering::Acquire);
+    if wake_raw == 0 {
+        return;
+    }
+    // SAFETY: the wake window belongs to this thread and is destroyed only
+    // after this hook is unhooked; `hwnd` comes from the event callback.
+    let _ = unsafe {
+        PostMessageW(
+            Some(win::hwnd(wake_raw)),
+            WAKE_MESSAGE,
+            WPARAM(0),
+            LPARAM(hwnd.0 as isize),
+        )
+    };
 }
 
 impl Drop for HiResTimer {
@@ -3785,6 +3864,28 @@ fn run(
         tracing::warn!(%error, "tab overlay: failed to register context menu class");
         return;
     }
+    let wake_class_name = win::wide(WAKE_CLASS);
+    let wake_wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(overlay_wake_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: crate::app_icon::large(),
+        // SAFETY: IDC_ARROW is a shared system cursor.
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        hbrBackground: Default::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: PCWSTR(wake_class_name.as_ptr()),
+        hIconSm: crate::app_icon::small(),
+    };
+    // SAFETY: `wake_wc` is fully initialized with cbSize and a valid class name.
+    let wake_atom = unsafe { RegisterClassExW(&wake_wc) };
+    if wake_atom == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+        tracing::warn!("tab overlay: RegisterClassExW(wake) failed");
+        return;
+    }
     // SAFETY: creates the single-threaded D2D factory.
     let factory = match unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) } {
         Ok(factory) => factory,
@@ -3825,8 +3926,39 @@ fn run(
         last_theme_check: now,
         cache_revision: u64::MAX,
         folder_icons,
+        wake: false,
     });
     let app_ptr: *mut OverlayApp = &mut *app;
+    let wake_title = win::wide(WAKE_TITLE);
+    // SAFETY: creates a hidden top-level wake window on this thread; the
+    // OverlayApp pointer is stored through WM_NCCREATE.
+    let wake_hwnd = match unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(wake_class_name.as_ptr()),
+            PCWSTR(wake_title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            Some(app_ptr as *const c_void),
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            tracing::warn!(%error, "tab overlay: cannot create wake window");
+            return;
+        }
+    };
+    WAKE_HWND.store(win::raw(wake_hwnd), Ordering::Release);
+    let location_hook = LocationHook::install();
+    if location_hook.is_none() {
+        tracing::warn!("tab overlay: SetWinEventHook failed; using polling only");
+    }
     let timer = HiResTimer::new();
     let mut message = MSG::default();
     loop {
@@ -3850,8 +3982,12 @@ fn run(
         }
         let now = Instant::now();
         // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by this thread.
-        let busy = unsafe { (&mut *app_ptr).update(now) };
-        let delay = if busy || had_event {
+        let (busy, woke) = unsafe {
+            let app = &mut *app_ptr;
+            let woke = std::mem::take(&mut app.wake);
+            (app.update(now), woke)
+        };
+        let delay = if busy || had_event || woke {
             ACTIVE_POLL_INTERVAL
         } else if unsafe { (&*app_ptr).windows.is_empty() } {
             EMPTY_POLL_INTERVAL
@@ -3860,6 +3996,10 @@ fn run(
         };
         timer.sleep(delay);
     }
+    drop(location_hook);
+    WAKE_HWND.store(0, Ordering::Release);
+    // SAFETY: destroys our own hidden wake window while `app` is still alive.
+    let _ = unsafe { DestroyWindow(wake_hwnd) };
     // Destroying the menu, editor and overlays while `app` is still alive keeps
     // their window procedures from observing a dangling pointer.
     app.menu = None;
@@ -3951,15 +4091,11 @@ fn restore_target_transitions(target: HWND) {
 }
 
 fn apply_dwm_attributes(hwnd: HWND, dark: bool) {
+    // The overlay paints its own opaque titlebar-matched background, so it
+    // deliberately skips the DWM system backdrop / frame extension: resizing
+    // a Mica-backed popup every frame is expensive and made live resize trail.
     // SAFETY: all pointers refer to initialized values valid for the calls.
     unsafe {
-        let backdrop = DWMSBT_TABBEDWINDOW;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const c_void,
-            size_of_val(&backdrop) as u32,
-        );
         let dark_flag: i32 = i32::from(dark);
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -3981,13 +4117,6 @@ fn apply_dwm_attributes(hwnd: HWND, dark: bool) {
             &border as *const _ as *const c_void,
             size_of_val(&border) as u32,
         );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 }
 
@@ -4040,6 +4169,44 @@ fn restore_target_focus(target_raw: isize) {
 fn editor_app_pointer(hwnd: HWND) -> *mut OverlayApp {
     // SAFETY: reads the user-data slot Windows stored for our own window.
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayApp }
+}
+
+/// Window procedure of the hidden wake window that forwards WinEvent
+/// location notifications from the hook callback to the overlay thread state.
+///
+/// # Safety
+/// Called by Windows with a valid window handle.
+unsafe extern "system" fn overlay_wake_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let create = lparam.0 as *const CREATESTRUCTW;
+        if !create.is_null() {
+            // SAFETY: lpCreateParams is the OverlayApp pointer passed by run().
+            let app_ptr = unsafe { (*create).lpCreateParams };
+            // SAFETY: stores the pointer for the lifetime of this wake window.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+            }
+        }
+        // SAFETY: default handling for WM_NCCREATE.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    if msg == WAKE_MESSAGE {
+        let app_ptr = editor_app_pointer(hwnd);
+        if !app_ptr.is_null() {
+            // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the
+            // overlay thread (this callback runs on that same thread).
+            let app = unsafe { &mut *app_ptr };
+            app.note_location_change(lparam.0);
+        }
+        return LRESULT(0);
+    }
+    // SAFETY: default handling for the wake window.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// Window procedure of the custom context menu popup (main card and submenu).

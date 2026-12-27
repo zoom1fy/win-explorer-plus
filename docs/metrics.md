@@ -415,6 +415,31 @@ Live-проверка (debug, временный `WXP_DATA_DIR`):
 Добавлены unit-тесты `layout_grows_with_wrapped_message_and_places_buttons` и
 `hit_test_matches_buttons_close_and_empty_area_across_dpi` (DPI 1.0–2.0).
 
+## Оверлей: live-resize без отставания — 2026-12-27
+
+Симптом: при перетаскивании верхней/боковой грани окна Explorer полоса
+`WxpTabOverlay` отставала/«отклеивалась» от заголовка на ~20–27 px (один шаг
+перерисовки). Причина — DWM system backdrop (`DWMSBT_TABBEDWINDOW` +
+`DwmExtendFrameIntoClientArea`) на непрозрачном owned-попапе: при каждом
+изменении размера DWM пересчитывал Mica-фон, и окно оверлея отставало от
+целевого окна. Дополнительно опрос был 4 мс и таймер не прерывался сообщениями.
+
+Исправление (окно остаётся отдельным top-level owned-попапом — дочерний HWND
+нельзя использовать, потому что XAML-контент вкладок Explorer рисуется поверх
+дочерних окон и дублирует полосу):
+- убран DWM backdrop и `DwmExtendFrameIntoClientArea` (фон всё равно рисуется
+  непрозрачным `sample_titlebar_color`), остались только dark-mode/угол/рамка;
+- `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` постит wake в скрытое окно
+  `WxpTabOverlayWake` при движении/ресайзе Explorer;
+- ожидание переведено на `MsgWaitForMultipleObjects(..., QS_ALLINPUT)`, активный
+  интервал 1 мс; сообщения будят поток сразу.
+
+Live-проверка (debug, временный `WXP_DATA_DIR`, scratch-окно Explorer, запись
+верхней полосы окна 1016×110 на 120 fps через gdigrab): при перетаскивании
+верхней грани на 40 px смещение `overlay_top - (target_top + 2)` — **0 px** на
+всех движущихся кадрах (раньше ±20–27 px). Статичный скриншот подтверждает, что
+полоса перекрывает нативную полосу вкладок одним слоем, без дублей.
+
 ## Как повторить
 
 ```powershell

@@ -743,8 +743,12 @@ crates/desktop/src/
   `WxpTabOverlay` (`WS_POPUP | WS_THICKFRAME`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`,
   `WM_NCHITTEST=HTCLIENT`, `WM_MOUSEACTIVATE=MA_NOACTIVATE`), назначает владельцем
   это окно Explorer через cross-process `SetWindowLongPtrW(GWLP_HWNDPARENT)` (при
-  отказе — Z-order fallback) и включает DWM `DWMSBT_TABBEDWINDOW`, тёмную/светлую
-  тему, `DWMWCP_DONOTROUND`, без рамки. Из UIA читается только frame `TabView`
+  отказе — Z-order fallback), оставляет его отдельным top-level окном (чтобы
+  перекрывать XAML-контент вкладок Explorer, который рисуется поверх дочерних
+  HWND) и применяет только `DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWCP_DONOTROUND` и
+  `DWMWA_BORDER_COLOR` без DWM system backdrop и `DwmExtendFrameIntoClientArea`:
+  Mica-фон на непрозрачном попапе при live-resize заставлял DWM отставать на шаг
+  перетаскивания. Из UIA читается только frame `TabView`
   (`ExplorerClient::tab_view_rect`), ширина полосы = `tab_view.w - 140 DIP*scale`,
   чтобы нативные кнопки окна оставались открытыми. Раскладка `plan_strip` чистая:
   естественная ширина вкладки зависит от длины подписи (104–208 DIP), при нехватке
@@ -761,7 +765,7 @@ crates/desktop/src/
   Фон окна — непрозрачный цвет нативного заголовка Explorer, снятый `PrintWindow`
   в полосе под кнопками minimize/maximize/close (`sample_titlebar_color`, DIP-точки
   у правого края); это устраняет шов, когда DWM backdrop маленького owned-попапа
-  тонируется иначе, чем заголовок Explorer (акцент/обои/active state). Проба
+  тонировался иначе, чем заголовок Explorer (акцент/обои/active state). Проба
   обновляется при смене темы; окно перерисовывается в этот цвет вместо прозрачного
   Clear. На время жизни оверлея владельцу выставляется
   `DWMWA_TRANSITIONS_FORCEDISABLED=1` (если он ещё не был включён кем-то другим;
@@ -772,8 +776,12 @@ crates/desktop/src/
   Поток оверлея не блокируется на UIA: геометрия и действия (`activate`, `close`,
   `open_tab`, `refresh_index`) выполняются в короткоживущих потоках и приходят
   через `mpsc` (`OverlayEvent`). Ожидание — высокоточный waitable timer
-  (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`): 8 мс в покое при видимых окнах, 20 мс
-  без окон, 1 мс при движении/анимации (вместо системного тика 15.6 мс). Из UIA-геометрии один раз извлекаются `StripInsets`
+  (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) через `MsgWaitForMultipleObjects` с
+  `QS_ALLINPUT`: 16 мс в покое при видимых окнах, 50 мс без окон, 1 мс при
+  движении/анимации; сообщения (включая WinEvent-wakeup) прерывают ожидание сразу.
+  Out-of-context `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` постит wake в
+  скрытое окно `WxpTabOverlayWake` при перемещении/ресайзе целевого окна, поэтому
+  полоса обновляется без ожидания тика таймера. Из UIA-геометрии один раз извлекаются `StripInsets`
   в DIP (отступы `TabView` от frame окна), после чего `tab_view` на каждом тике
   выводится из `GetWindowRect` — поэтому move/resize/maximize/unmaximize и смена DPI
   не ждут UIA и не накапливают ошибку ширины; при чистом движении раскладка не
