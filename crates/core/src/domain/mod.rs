@@ -9,8 +9,8 @@ mod preset;
 mod session;
 
 pub use alias::{
-    ALIAS_SCHEMA_VERSION, AliasSnapshot, TabAliasRecord, TabColor, reconcile, reconcile_locations,
-    validate_alias,
+    ALIAS_SCHEMA_VERSION, AliasSnapshot, TabAliasRecord, TabColor, TabLabel, TabLabels, reconcile,
+    reconcile_locations, validate_alias,
 };
 pub use error::DomainError;
 pub use geometry::{Environment, MonitorId, MonitorInfo, PixelRect, Placement};
@@ -19,5 +19,5 @@ pub use location::{Location, LocationKind};
 pub use preset::{Preset, PresetMeta};
 pub use session::{
     MAX_ALIAS_CHARS, MAX_LABEL_CHARS, ObservedTab, SCHEMA_VERSION, SessionSnapshot, SessionSource,
-    TabSnapshot, UnixSeconds, WindowInfo, WindowSnapshot,
+    TabSnapshot, UnixSeconds, WindowInfo, WindowSnapshot, snapshot_tabs,
 };

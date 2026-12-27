@@ -1,11 +1,16 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 use wxp_core::{
     Explorer, MonitorId, PixelRect, Placement, RestorePlan, RestorePolicy, RestoreReport,
-    RestoreSink, RestoreWarning, WindowSnapshot, plan_restore, restore_windows,
+    RestoreSink, RestoreWarning, WindowHandle, WindowSnapshot, plan_restore, restore_windows,
 };
 use wxp_explorer::ExplorerClient;
+use wxp_store::Paths;
+
+use crate::labels::persist_restored_labels;
 
 /// Shared restore flow for sessions and presets.
 ///
@@ -13,6 +18,7 @@ use wxp_explorer::ExplorerClient;
 /// confirmation (unless `yes`) and progress is reported through [`CliSink`].
 pub fn run_restore(
     client: &ExplorerClient,
+    paths: &Paths,
     windows: &[WindowSnapshot],
     policy: &RestorePolicy,
     dry_run: bool,
@@ -38,7 +44,14 @@ pub fn run_restore(
         }
     }
 
-    let report = restore_windows(client, windows, policy, &CliSink)?;
+    let sink = CliSink::default();
+    let report = restore_windows(client, windows, policy, &sink)?;
+    let opened = sink
+        .opened
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    persist_restored_labels(paths, windows, &opened);
     print_report(&report);
     Ok(if report.has_failures() {
         ExitCode::from(3)
@@ -82,11 +95,21 @@ pub fn placement_name(placement: Placement) -> &'static str {
     }
 }
 
-struct CliSink;
+#[derive(Default)]
+struct CliSink {
+    opened: Mutex<HashMap<usize, WindowHandle>>,
+}
 
 impl RestoreSink for CliSink {
     fn window_started(&self, window: usize, total: usize) {
         println!("Window {}/{}:", window + 1, total);
+    }
+
+    fn window_opened(&self, window: usize, handle: WindowHandle) {
+        self.opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(window, handle);
     }
 
     fn tab_opened(&self, window: usize, tab: usize, total: usize) {

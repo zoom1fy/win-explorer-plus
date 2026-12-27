@@ -5,6 +5,7 @@ use wxp_store::Paths;
 
 mod cli;
 mod doctor;
+mod labels;
 mod os;
 mod platform;
 mod preset;

@@ -2,11 +2,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use uuid::Uuid;
-use wxp_core::{Preset, PresetError, PresetService, RestorePolicy};
+use wxp_core::{Preset, PresetError, PresetService, RestorePolicy, TabColor};
 use wxp_explorer::ExplorerClient;
 use wxp_store::{FilePresetStore, Paths};
 
 use crate::cli::PresetCommand;
+use crate::labels::live_labels;
 use crate::restore_ui::{confirm, describe_geometry, placement_name, run_restore};
 
 pub fn run(paths: &Paths, command: PresetCommand) -> anyhow::Result<ExitCode> {
@@ -28,6 +29,12 @@ pub fn run(paths: &Paths, command: PresetCommand) -> anyhow::Result<ExitCode> {
             alias,
             clear,
         } => set_alias(paths, &query, tab_index, alias.as_deref(), clear),
+        PresetCommand::Color {
+            query,
+            tab_index,
+            color,
+            clear,
+        } => set_color(paths, &query, tab_index, color.as_deref(), clear),
     }
 }
 
@@ -37,7 +44,8 @@ fn save(paths: &Paths, name: &str) -> anyhow::Result<ExitCode> {
     let service = PresetService::new(&store);
 
     let started = Instant::now();
-    let preset = service.save_current(&client, name)?;
+    let labels = live_labels(paths);
+    let preset = service.save_current(&client, name, &labels)?;
     println!(
         "Saved preset \"{}\" ({}): {} window(s), {} tab(s) in {} ms",
         preset.name,
@@ -118,7 +126,7 @@ fn restore(
         restore_bounds: !no_bounds,
         activate_last: true,
     };
-    run_restore(&client, &preset.windows, &policy, dry_run, yes)
+    run_restore(&client, paths, &preset.windows, &policy, dry_run, yes)
 }
 
 fn rename(paths: &Paths, query: &str, new_name: &str) -> anyhow::Result<ExitCode> {
@@ -196,6 +204,56 @@ fn set_alias(
     Ok(ExitCode::SUCCESS)
 }
 
+fn set_color(
+    paths: &Paths,
+    query: &str,
+    tab_index: usize,
+    color: Option<&str>,
+    clear: bool,
+) -> anyhow::Result<ExitCode> {
+    let store = FilePresetStore::new(paths.clone());
+    let service = PresetService::new(&store);
+    let Some(id) = resolve(&service, query)? else {
+        return Ok(ExitCode::from(2));
+    };
+    let value = if clear {
+        None
+    } else {
+        match color {
+            None | Some("-") => None,
+            Some(name) => match TabColor::parse(name) {
+                Some(color) => Some(color),
+                None => {
+                    eprintln!(
+                        "unknown tab color \"{name}\" (use red, orange, yellow, green, teal, blue, purple, gray or -)"
+                    );
+                    return Ok(ExitCode::from(2));
+                }
+            },
+        }
+    };
+    let preset = service.set_color(&id.to_string(), tab_index, value)?;
+    match preset
+        .windows
+        .iter()
+        .flat_map(|window| window.tabs.iter())
+        .nth(tab_index)
+        .and_then(|tab| tab.color)
+    {
+        Some(applied) => println!(
+            "Preset \"{}\": tab {} color set to {}",
+            preset.name,
+            tab_index,
+            applied.as_str()
+        ),
+        None => println!(
+            "Preset \"{}\": tab {} color cleared",
+            preset.name, tab_index
+        ),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Resolves `<name | id | id-prefix>`; returns `Ok(None)` after printing
 /// candidates when the reference is ambiguous (the command exits with code 2).
 fn resolve(service: &PresetService<'_>, query: &str) -> anyhow::Result<Option<Uuid>> {
@@ -244,13 +302,16 @@ fn print_preset(preset: &Preset) {
             } else {
                 " "
             };
-            let alias = tab
+            let mut labels = tab
                 .alias
                 .as_deref()
                 .map(|alias| format!("  alias=\"{alias}\""))
                 .unwrap_or_default();
+            if let Some(color) = tab.color {
+                labels.push_str(&format!("  color={}", color.as_str()));
+            }
             println!(
-                "    [{index}] {marker} {}  (\"{}\"){alias}",
+                "    [{index}] {marker} {}  (\"{}\"){labels}",
                 tab.location.as_navigate_arg(),
                 tab.title
             );

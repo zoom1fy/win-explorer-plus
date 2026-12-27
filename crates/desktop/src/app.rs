@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -42,8 +43,9 @@ use crate::restore_progress::{RestoreProgressEvent, RestoreProgressWindow, progr
 use crate::settings_window::{SettingsAction, SettingsKeyAction, SettingsWindow};
 use crate::status::set_status;
 use crate::tab_index::{
-    CommandEntry, PaletteCommand, PaletteData, PaletteItem, TabCache, TabIndex, persist_aliases,
-    refresh_index, remove_tab, set_tab_alias, set_tab_color,
+    CommandEntry, PaletteCommand, PaletteData, PaletteItem, TabCache, TabIndex,
+    apply_snapshot_labels, persist_aliases, refresh_index, remove_tab, set_tab_alias,
+    set_tab_color,
 };
 use crate::tab_overlay::{OverlayHoverRegistry, TabOverlayHandle};
 use crate::tray::Tray;
@@ -158,6 +160,9 @@ struct DesktopSink {
     hwnd: isize,
     client: Arc<ExplorerClient>,
     tab_index: TabIndex,
+    paths: Paths,
+    windows: Vec<WindowSnapshot>,
+    opened: Mutex<HashMap<usize, WindowHandle>>,
     label: String,
     total_tabs: usize,
     completed_tabs: AtomicUsize,
@@ -167,6 +172,35 @@ impl DesktopSink {
     fn refresh_cache(&self) {
         if let Err(error) = refresh_index(self.client.as_ref(), &self.tab_index) {
             tracing::debug!(%error, "restore: tab index refresh failed");
+        }
+    }
+
+    fn apply_labels_for(&self, window: usize) {
+        let Some(handle) = self
+            .opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&window)
+            .copied()
+        else {
+            return;
+        };
+        let Some(snapshot) = self.windows.get(window) else {
+            return;
+        };
+        apply_snapshot_labels(&self.tab_index, handle, &snapshot.tabs);
+    }
+
+    fn apply_all_labels(&self) {
+        let opened = self
+            .opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for (window, handle) in opened {
+            if let Some(snapshot) = self.windows.get(window) {
+                apply_snapshot_labels(&self.tab_index, handle, &snapshot.tabs);
+            }
         }
     }
 
@@ -191,8 +225,13 @@ impl RestoreSink for DesktopSink {
         self.post_progress(format!("Window {}/{}", window + 1, total), completed);
     }
 
-    fn window_opened(&self, _window: usize, _handle: WindowHandle) {
+    fn window_opened(&self, window: usize, handle: WindowHandle) {
+        self.opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(window, handle);
         self.refresh_cache();
+        self.apply_labels_for(window);
     }
 
     fn tab_opened(&self, window: usize, tab: usize, total: usize) {
@@ -215,6 +254,7 @@ impl RestoreSink for DesktopSink {
             completed,
         );
         self.refresh_cache();
+        self.apply_labels_for(window);
     }
 
     fn warning(&self, warning: &RestoreWarning) {
@@ -223,6 +263,8 @@ impl RestoreSink for DesktopSink {
 
     fn finished(&self, _report: &RestoreReport) {
         self.refresh_cache();
+        self.apply_all_labels();
+        persist_aliases(&self.paths, &self.tab_index);
     }
 }
 
@@ -808,6 +850,7 @@ impl App {
         let client = Arc::clone(&self.client);
         let status = Arc::clone(&self.status);
         let tab_index = Arc::clone(&self.tab_index);
+        let paths = self.paths.clone();
         let hwnd = self.hwnd_raw();
         let label = label.to_owned();
         let policy = RestorePolicy::default();
@@ -820,6 +863,9 @@ impl App {
                 hwnd,
                 client: Arc::clone(&client),
                 tab_index,
+                paths,
+                windows: windows.clone(),
+                opened: Mutex::new(HashMap::new()),
                 label: label.clone(),
                 total_tabs,
                 completed_tabs: AtomicUsize::new(0),
@@ -881,6 +927,7 @@ impl App {
         let paths = self.paths.clone();
         let status = Arc::clone(&self.status);
         let resync = Arc::clone(&self.resync);
+        let tab_index = Arc::clone(&self.tab_index);
         let history_limit = self.settings.autosave.history_limit;
         let hwnd = self.hwnd_raw();
 
@@ -889,7 +936,11 @@ impl App {
             let _guard = guard;
             let store = FileSessionStore::with_history_limit(paths, history_limit);
             let service = SessionService::new(client.as_ref(), &store);
-            let (text, warning) = match service.capture(SessionSource::Manual) {
+            let labels = tab_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .labels();
+            let (text, warning) = match service.capture(SessionSource::Manual, &labels) {
                 Ok(snapshot) => {
                     resync.store(true, Ordering::SeqCst);
                     (
@@ -958,12 +1009,17 @@ impl App {
     fn save_preset_window(&self, handle: WindowHandle, guard: BusyGuard) {
         let client = Arc::clone(&self.client);
         let paths = self.paths.clone();
+        let tab_index = Arc::clone(&self.tab_index);
         let hwnd = self.hwnd_raw();
 
         thread::spawn(move || {
             let _guard = guard;
             let store = FilePresetStore::new(paths);
             let service = PresetService::new(&store);
+            let labels = tab_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .labels();
             let base = auto_preset_name();
             let mut saved = None;
             let mut failure = None;
@@ -973,7 +1029,7 @@ impl App {
                 } else {
                     format!("{base} ({attempt})")
                 };
-                match service.save_window(client.as_ref(), &name, handle) {
+                match service.save_window(client.as_ref(), &name, handle, &labels) {
                     Ok(preset) => {
                         saved = Some(preset);
                         break;

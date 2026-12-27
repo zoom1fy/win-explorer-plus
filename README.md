@@ -46,8 +46,9 @@ UI Automation APIs, then restores them on demand.
   save preset, open settings) and to manage presets.
 - **Tab aliases and colors** — press `F2` on a tab to give it a display alias (up
   to 20 characters) and `F3` to cycle its color. Aliases are searchable and
-  persist across restarts; an empty alias or `Reset alias` restores the folder
-  name.
+  persist across restarts; aliases and colors are also stored in saved sessions
+  and presets and restored with them. An empty alias or `Reset alias` restores
+  the folder name.
 - **Tab strip overlay** — draws aliases, colors and native folder icons over the
   native Explorer tab strip without modifying Explorer. Tabs adapt to the window
   width and switch to a compact scrollable layout when there are many of them.
@@ -157,7 +158,7 @@ reproducing bugs:
 ```powershell
 wxp doctor [--json]
 wxp session capture|show|history|restore
-wxp preset save|list|show|restore|rename|rm|alias
+wxp preset save|list|show|restore|rename|rm|alias|color
 ```
 
 Run `wxp <command> --help` for details. `wxp preset save <name>` captures the

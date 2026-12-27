@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use uuid::Uuid;
 use wxp_core::{
-    AliasSnapshot, ExplorerError, Location, TabAliasRecord, TabColor, WindowHandle,
-    reconcile_locations,
+    AliasSnapshot, ExplorerError, Location, TabAliasRecord, TabColor, TabLabel, TabLabels, TabSlot,
+    TabSnapshot, WindowHandle, reconcile_locations,
 };
 use wxp_explorer::ExplorerClient;
 use wxp_store::{FileAliasStore, Paths};
@@ -109,6 +109,27 @@ impl TabCache {
     pub(crate) fn set_pending_aliases(&mut self, aliases: Vec<TabAliasRecord>) {
         self.pending_aliases = aliases;
         self.touch();
+    }
+
+    /// Live labels keyed by slot and location.
+    pub(crate) fn labels(&self) -> TabLabels {
+        let mut labels = TabLabels::default();
+        for tab in &self.tabs {
+            if tab.has_label() {
+                labels.insert(
+                    TabSlot {
+                        window: tab.window,
+                        index: tab.tab_index,
+                    },
+                    tab.location.clone(),
+                    TabLabel {
+                        alias: tab.alias.clone(),
+                        color: tab.color,
+                    },
+                );
+            }
+        }
+        labels
     }
 
     /// Labels (alias and/or color) of the cached tabs, ready to be persisted
@@ -345,6 +366,34 @@ fn find_entry_mut<'a>(
             .position(|entry| entry.window == window && entry.location.same_target(location))
     })?;
     entries.get_mut(position)
+}
+
+/// Applies restored snapshot labels to cached tabs by slot and location.
+pub(crate) fn apply_snapshot_labels(
+    index: &Mutex<TabCache>,
+    window: WindowHandle,
+    tabs: &[TabSnapshot],
+) {
+    let mut cache = index
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut changed = false;
+    for (position, tab) in tabs.iter().enumerate() {
+        let Some(entry) = find_entry_mut(&mut cache.tabs, window, position as u32, &tab.location)
+        else {
+            continue;
+        };
+        let alias = tab.alias.clone();
+        let color = tab.color;
+        if entry.alias != alias || entry.color != color {
+            entry.alias = alias;
+            entry.color = color;
+            changed = true;
+        }
+    }
+    if changed {
+        cache.touch();
+    }
 }
 
 /// Removes a just-closed tab from the cache and shifts the indices of later
@@ -776,6 +825,39 @@ mod tests {
         assert_eq!(records[1].index, 2);
         assert_eq!(records[1].alias, None);
         assert_eq!(records[1].color, Some(TabColor::Purple));
+    }
+
+    #[test]
+    fn labels_map_and_apply_snapshot_labels_work_by_slot_and_location() {
+        let window = WindowHandle::new(0x100).expect("handle");
+        let cache = TabCache {
+            tabs: vec![
+                aliased(colored(tab(0, "A", r"C:\A"), TabColor::Blue), "Alpha"),
+                tab(1, "B", r"C:\B"),
+            ],
+            pending_aliases: Vec::new(),
+            revision: 0,
+            ..TabCache::default()
+        };
+        let labels = cache.labels();
+        assert_eq!(labels.len(), 1);
+        let slot = TabSlot { window, index: 0 };
+        let location = Location::parse(r"C:\A").expect("location");
+        let label = labels.get(slot, &location).expect("label");
+        assert_eq!(label.alias.as_deref(), Some("Alpha"));
+        assert_eq!(label.color, Some(TabColor::Blue));
+
+        let index = Mutex::new(cache);
+        let mut first = TabSnapshot::new(Location::parse(r"C:\A").expect("location"), "A");
+        first.set_alias(Some("Restored")).expect("alias");
+        first.set_color(Some(TabColor::Green));
+        let second = TabSnapshot::new(Location::parse(r"C:\B").expect("location"), "B");
+        apply_snapshot_labels(&index, window, &[first, second]);
+        let guard = index.lock().expect("lock");
+        assert_eq!(guard.tabs[0].alias.as_deref(), Some("Restored"));
+        assert_eq!(guard.tabs[0].color, Some(TabColor::Green));
+        assert_eq!(guard.tabs[1].alias, None);
+        assert_eq!(guard.revision(), 1);
     }
 
     #[test]

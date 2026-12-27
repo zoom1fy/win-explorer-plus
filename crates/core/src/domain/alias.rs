@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::session::{MAX_ALIAS_CHARS, validate_label};
-use super::{DomainError, Location, TabSnapshot, WindowHandle};
+use super::{DomainError, Location, TabSlot, TabSnapshot, WindowHandle};
 
 /// Version of the persisted `aliases.json` format (v2 adds optional colors and
 /// optional aliases; v1 files with a required alias still load).
@@ -46,11 +46,101 @@ impl TabColor {
             }
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Teal => "teal",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Gray => "gray",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let lowered = value.trim().to_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|color| color.as_str() == lowered)
+    }
 }
 
 /// Trims and validates a user-visible tab alias.
 pub fn validate_alias(value: &str) -> Result<String, DomainError> {
     validate_label(value, DomainError::InvalidAlias, MAX_ALIAS_CHARS)
+}
+
+/// Optional alias and color shared by snapshots, `aliases.json` and the live cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabLabel {
+    pub alias: Option<String>,
+    pub color: Option<TabColor>,
+}
+
+impl TabLabel {
+    pub fn new(alias: Option<&str>, color: Option<TabColor>) -> Result<Self, DomainError> {
+        Ok(Self {
+            alias: alias.map(validate_alias).transpose()?,
+            color,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.alias.is_none() && self.color.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabLabelEntry {
+    slot: TabSlot,
+    location: Location,
+    label: TabLabel,
+}
+
+/// Label lookup keyed by slot and validated against location.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabLabels {
+    entries: Vec<TabLabelEntry>,
+}
+
+impl TabLabels {
+    pub fn insert(&mut self, slot: TabSlot, location: Location, label: TabLabel) {
+        if label.is_empty() {
+            return;
+        }
+        self.entries.push(TabLabelEntry {
+            slot,
+            location,
+            label,
+        });
+    }
+
+    pub fn get(&self, slot: TabSlot, location: &Location) -> Option<&TabLabel> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.slot == slot && entry.location.same_target(location))
+            .map(|entry| &entry.label)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn from_records(records: &[TabAliasRecord]) -> Self {
+        let mut labels = Self::default();
+        for record in records {
+            labels.insert(record.slot(), record.location.clone(), record.label());
+        }
+        labels
+    }
 }
 
 /// Persisted label (alias and/or color) of one live Explorer tab, keyed by its
@@ -96,6 +186,20 @@ impl TabAliasRecord {
             validate_alias(alias)?;
         }
         Ok(())
+    }
+
+    pub fn slot(&self) -> TabSlot {
+        TabSlot {
+            window: self.window,
+            index: self.index,
+        }
+    }
+
+    pub fn label(&self) -> TabLabel {
+        TabLabel {
+            alias: self.alias.clone(),
+            color: self.color,
+        }
     }
 }
 
@@ -202,6 +306,57 @@ mod tests {
             tab.set_alias(Some(alias)).expect("alias");
         }
         tab
+    }
+
+    #[test]
+    fn color_names_parse_and_format() {
+        for color in TabColor::ALL {
+            assert_eq!(TabColor::parse(color.as_str()), Some(color));
+            assert_eq!(TabColor::parse(&color.as_str().to_uppercase()), Some(color));
+        }
+        assert_eq!(TabColor::parse("nope"), None);
+        assert_eq!(
+            serde_json::from_str::<TabColor>("\"teal\"").expect("deserialize"),
+            TabColor::Teal
+        );
+    }
+
+    #[test]
+    fn labels_match_slot_and_location_case_insensitively() {
+        let window = WindowHandle::new(0x10).expect("handle");
+        let slot = TabSlot { window, index: 1 };
+        let mut labels = TabLabels::default();
+        labels.insert(
+            slot,
+            location(r"C:\Work"),
+            TabLabel::new(Some(" Job "), Some(TabColor::Teal)).expect("label"),
+        );
+        assert_eq!(
+            labels
+                .get(slot, &location(r"c:\work"))
+                .expect("label")
+                .alias
+                .as_deref(),
+            Some("Job")
+        );
+        assert!(
+            labels
+                .get(TabSlot { window, index: 0 }, &location(r"C:\Work"),)
+                .is_none()
+        );
+        assert!(labels.get(slot, &location(r"C:\Other")).is_none());
+
+        let record =
+            TabAliasRecord::new(window, 1, location(r"C:\Work"), None, Some(TabColor::Blue))
+                .expect("record");
+        let from_records = TabLabels::from_records(&[record]);
+        assert_eq!(
+            from_records
+                .get(slot, &location(r"C:\Work"))
+                .expect("label")
+                .color,
+            Some(TabColor::Blue)
+        );
     }
 
     #[test]

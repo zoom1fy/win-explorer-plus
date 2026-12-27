@@ -2,8 +2,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::domain::{
-    DomainError, ObservedTab, Placement, Preset, PresetMeta, TabSnapshot, WindowHandle, WindowInfo,
-    WindowSnapshot,
+    DomainError, ObservedTab, Placement, Preset, PresetMeta, TabColor, TabLabels, WindowHandle,
+    WindowInfo, WindowSnapshot, snapshot_tabs,
 };
 use crate::ports::{Explorer, ExplorerError, PresetStore, StoreError};
 
@@ -74,7 +74,12 @@ impl<'a> PresetService<'a> {
     /// windows used as a fallback when no visible window exists. Existing
     /// multi-window preset files remain readable and restorable. Interactive
     /// callers that want an explicit choice should use [`Self::save_window`].
-    pub fn save_current(&self, explorer: &dyn Explorer, name: &str) -> Result<Preset, PresetError> {
+    pub fn save_current(
+        &self,
+        explorer: &dyn Explorer,
+        name: &str,
+        labels: &TabLabels,
+    ) -> Result<Preset, PresetError> {
         let name = self.ensure_name_available(name, None)?;
         let now = unix_now();
         let mut windows = explorer.windows()?;
@@ -88,7 +93,7 @@ impl<'a> PresetService<'a> {
             if observed.is_empty() {
                 continue;
             }
-            let snapshot = capture_window(explorer, &window, observed)?;
+            let snapshot = capture_window(explorer, &window, observed, labels)?;
             return self.store_preset(&name, snapshot, now);
         }
         Err(PresetError::NoWindows)
@@ -107,6 +112,7 @@ impl<'a> PresetService<'a> {
         explorer: &dyn Explorer,
         name: &str,
         window: WindowHandle,
+        labels: &TabLabels,
     ) -> Result<Preset, PresetError> {
         let name = self.ensure_name_available(name, None)?;
         let now = unix_now();
@@ -123,7 +129,7 @@ impl<'a> PresetService<'a> {
             .into_iter()
             .find(|info| info.handle == window)
             .ok_or(PresetError::WindowUnavailable(window))?;
-        let snapshot = capture_window(explorer, &info, observed)?;
+        let snapshot = capture_window(explorer, &info, observed, labels)?;
         self.store_preset(&name, snapshot, now)
     }
 
@@ -245,6 +251,41 @@ impl<'a> PresetService<'a> {
         Ok(preset)
     }
 
+    /// Sets or clears a tab color by flat tab index.
+    pub fn set_color(
+        &self,
+        query: &str,
+        tab_index: usize,
+        color: Option<TabColor>,
+    ) -> Result<Preset, PresetError> {
+        let id = self.resolve(query)?;
+        let mut preset = self.get(id)?;
+        let total = preset.tab_count();
+        let mut current = 0usize;
+        let mut applied = false;
+        'outer: for window in &mut preset.windows {
+            for tab in &mut window.tabs {
+                if current == tab_index {
+                    tab.set_color(color);
+                    applied = true;
+                    break 'outer;
+                }
+                current += 1;
+            }
+        }
+        if !applied {
+            return Err(PresetError::TabOutOfRange {
+                index: tab_index,
+                tabs: total,
+            });
+        }
+        preset.updated_at = unix_now();
+        preset.validate()?;
+        self.presets.save(&preset)?;
+        tracing::info!(preset = %preset.name, tab_index, "preset color updated");
+        Ok(preset)
+    }
+
     /// Validates `name` and rejects a case-insensitive duplicate of another preset.
     fn ensure_name_available(
         &self,
@@ -271,15 +312,13 @@ fn capture_window(
     explorer: &dyn Explorer,
     info: &WindowInfo,
     observed: Vec<ObservedTab>,
+    labels: &TabLabels,
 ) -> Result<WindowSnapshot, PresetError> {
     let active = explorer
         .active_tab(info.handle)?
         .unwrap_or(0)
         .min(observed.len().saturating_sub(1));
-    let tabs: Vec<TabSnapshot> = observed
-        .into_iter()
-        .map(|tab| TabSnapshot::new(tab.location, tab.title))
-        .collect();
+    let tabs = snapshot_tabs(observed, labels)?;
     Ok(WindowSnapshot::new(tabs, active)?.with_geometry(
         Some(info.bounds),
         info.placement,
@@ -385,7 +424,9 @@ mod tests {
         let service = PresetService::new(&store);
         let explorer = explorer();
 
-        let saved = service.save_current(&explorer, "  Работа  ").expect("save");
+        let saved = service
+            .save_current(&explorer, "  Работа  ", &TabLabels::default())
+            .expect("save");
 
         assert_eq!(saved.name, "Работа");
         assert_eq!(saved.windows.len(), 1);
@@ -427,7 +468,9 @@ mod tests {
                 Placement::Normal,
             );
 
-        let saved = service.save_current(&explorer, "Work").expect("save");
+        let saved = service
+            .save_current(&explorer, "Work", &TabLabels::default())
+            .expect("save");
 
         assert_eq!(saved.windows.len(), 1);
         assert_eq!(saved.tab_count(), 2);
@@ -448,7 +491,9 @@ mod tests {
             Placement::Minimized,
         );
 
-        let saved = service.save_current(&explorer, "Work").expect("save");
+        let saved = service
+            .save_current(&explorer, "Work", &TabLabels::default())
+            .expect("save");
 
         assert_eq!(saved.windows.len(), 1);
         assert_eq!(saved.tab_count(), 1);
@@ -462,9 +507,11 @@ mod tests {
         let service = PresetService::new(&store);
         let explorer = explorer();
 
-        service.save_current(&explorer, "Работа").expect("first");
+        service
+            .save_current(&explorer, "Работа", &TabLabels::default())
+            .expect("first");
         let error = service
-            .save_current(&explorer, " работа ")
+            .save_current(&explorer, " работа ", &TabLabels::default())
             .expect_err("duplicate must fail");
         assert!(matches!(error, PresetError::NameTaken(_)));
         assert_eq!(store.len(), 1);
@@ -476,12 +523,16 @@ mod tests {
         let service = PresetService::new(&store);
 
         let error = service
-            .save_current(&FakeExplorer::new(primary_only()), "Work")
+            .save_current(
+                &FakeExplorer::new(primary_only()),
+                "Work",
+                &TabLabels::default(),
+            )
             .expect_err("no windows");
         assert!(matches!(error, PresetError::NoWindows));
 
         let error = service
-            .save_current(&explorer(), "   ")
+            .save_current(&explorer(), "   ", &TabLabels::default())
             .expect_err("empty name");
         assert!(matches!(
             error,
@@ -520,7 +571,7 @@ mod tests {
         let chosen = WindowHandle::new(0x110).expect("handle");
 
         let saved = service
-            .save_window(&explorer, "  Work  ", chosen)
+            .save_window(&explorer, "  Work  ", chosen, &TabLabels::default())
             .expect("save");
 
         assert_eq!(saved.name, "Work");
@@ -545,7 +596,7 @@ mod tests {
 
         let empty = WindowHandle::new(0x110).expect("handle");
         let error = service
-            .save_window(&explorer, "Empty", empty)
+            .save_window(&explorer, "Empty", empty, &TabLabels::default())
             .expect_err("tabless window");
         assert!(matches!(
             error,
@@ -554,7 +605,7 @@ mod tests {
 
         let vanished = WindowHandle::new(0x120).expect("handle");
         let error = service
-            .save_window(&explorer, "Gone", vanished)
+            .save_window(&explorer, "Gone", vanished, &TabLabels::default())
             .expect_err("vanished window");
         assert!(matches!(
             error,
@@ -563,7 +614,7 @@ mod tests {
 
         let missing = WindowHandle::new(0x999).expect("handle");
         let error = service
-            .save_window(&explorer, "Missing", missing)
+            .save_window(&explorer, "Missing", missing, &TabLabels::default())
             .expect_err("unknown handle");
         assert!(matches!(
             error,
@@ -580,9 +631,11 @@ mod tests {
         let first = WindowHandle::new(0x110).expect("handle");
         let second = WindowHandle::new(0x100).expect("handle");
 
-        service.save_window(&explorer, "Work", first).expect("save");
+        service
+            .save_window(&explorer, "Work", first, &TabLabels::default())
+            .expect("save");
         let error = service
-            .save_window(&explorer, " work ", second)
+            .save_window(&explorer, " work ", second, &TabLabels::default())
             .expect_err("duplicate must fail");
         assert!(matches!(error, PresetError::NameTaken(_)));
         assert_eq!(store.len(), 1);
@@ -703,6 +756,42 @@ mod tests {
             error,
             PresetError::Domain(DomainError::InvalidAlias(_))
         ));
+    }
+
+    #[test]
+    fn save_window_attaches_live_labels_and_set_color_preserves_alias() {
+        let store = MemoryPresetStore::default();
+        let service = PresetService::new(&store);
+        let explorer = explorer();
+        let window = WindowHandle::new(0x100).expect("handle");
+        let tab = crate::domain::TabSlot { window, index: 0 };
+        let mut labels = TabLabels::default();
+        labels.insert(
+            tab,
+            crate::domain::Location::parse(r"C:\Windows").expect("location"),
+            crate::domain::TabLabel::new(Some("System"), Some(TabColor::Blue)).expect("label"),
+        );
+
+        let saved = service
+            .save_window(&explorer, "Work", window, &labels)
+            .expect("save");
+        assert_eq!(saved.windows[0].tabs[0].alias.as_deref(), Some("System"));
+        assert_eq!(saved.windows[0].tabs[0].color, Some(TabColor::Blue));
+
+        let colored = service
+            .set_color("work", 0, Some(TabColor::Purple))
+            .expect("color");
+        assert_eq!(colored.windows[0].tabs[0].color, Some(TabColor::Purple));
+        assert_eq!(colored.windows[0].tabs[0].alias.as_deref(), Some("System"));
+
+        let cleared = service.set_color("work", 0, None).expect("clear");
+        assert_eq!(cleared.windows[0].tabs[0].color, None);
+        assert_eq!(cleared.windows[0].tabs[0].alias.as_deref(), Some("System"));
+
+        let error = service
+            .set_color("work", 9, Some(TabColor::Red))
+            .expect_err("out of range");
+        assert!(matches!(error, PresetError::TabOutOfRange { index: 9, .. }));
     }
 
     #[test]

@@ -119,7 +119,12 @@ fn run(context: MonitorContext, shutdown: Arc<AtomicBool>) {
             continue;
         }
 
-        let snapshot = match service.snapshot(SessionSource::Auto, unix_now()) {
+        let labels = context
+            .tab_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .labels();
+        let snapshot = match service.snapshot(SessionSource::Auto, unix_now(), &labels) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 tracing::debug!(%error, "autosave: could not capture the session");

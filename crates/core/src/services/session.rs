@@ -3,7 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 use crate::domain::{
-    DomainError, SessionSnapshot, SessionSource, TabSnapshot, UnixSeconds, WindowSnapshot,
+    DomainError, SessionSnapshot, SessionSource, TabLabels, UnixSeconds, WindowSnapshot,
+    snapshot_tabs,
 };
 use crate::ports::{Explorer, ExplorerError, SessionStore, StoreError};
 
@@ -34,6 +35,7 @@ pub(crate) fn capture_snapshot(
     explorer: &dyn Explorer,
     source: SessionSource,
     captured_at: UnixSeconds,
+    labels: &TabLabels,
 ) -> Result<SessionSnapshot, SessionError> {
     let windows = explorer.windows()?;
     let mut snapshots = Vec::with_capacity(windows.len());
@@ -58,10 +60,7 @@ pub(crate) fn capture_snapshot(
             .active_tab(window.handle)?
             .unwrap_or(0)
             .min(observed.len() - 1);
-        let tabs: Vec<TabSnapshot> = observed
-            .into_iter()
-            .map(|tab| TabSnapshot::new(tab.location, tab.title))
-            .collect();
+        let tabs = snapshot_tabs(observed, labels)?;
         snapshots.push(WindowSnapshot::new(tabs, active)?.with_geometry(
             Some(window.bounds),
             window.placement,
@@ -91,8 +90,12 @@ impl<'a> SessionService<'a> {
     }
 
     /// Captures the current session and persists it as `session.json`.
-    pub fn capture(&self, source: SessionSource) -> Result<SessionSnapshot, SessionError> {
-        let snapshot = capture_snapshot(self.explorer, source, unix_now())?;
+    pub fn capture(
+        &self,
+        source: SessionSource,
+        labels: &TabLabels,
+    ) -> Result<SessionSnapshot, SessionError> {
+        let snapshot = capture_snapshot(self.explorer, source, unix_now(), labels)?;
         self.store.save(&snapshot)?;
         tracing::info!(
             windows = snapshot.windows.len(),
@@ -110,8 +113,9 @@ impl<'a> SessionService<'a> {
         &self,
         source: SessionSource,
         captured_at: UnixSeconds,
+        labels: &TabLabels,
     ) -> Result<SessionSnapshot, SessionError> {
-        capture_snapshot(self.explorer, source, captured_at)
+        capture_snapshot(self.explorer, source, captured_at, labels)
     }
 
     /// Returns the last persisted session, if any.
@@ -133,7 +137,7 @@ impl<'a> SessionService<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{PixelRect, Placement};
+    use crate::domain::{PixelRect, Placement, TabLabels, TabSnapshot};
     use crate::services::test_support::{
         FakeExplorer, MemoryStore, RecordingSink, loc, primary_only,
     };
@@ -154,7 +158,7 @@ mod tests {
         let service = SessionService::new(&explorer, &store);
 
         let snapshot = service
-            .snapshot(SessionSource::Manual, 42)
+            .snapshot(SessionSource::Manual, 42, &TabLabels::default())
             .expect("snapshot");
 
         assert_eq!(snapshot.captured_at, 42);
@@ -181,7 +185,9 @@ mod tests {
         let store = MemoryStore::default();
         let service = SessionService::new(&explorer, &store);
 
-        let snapshot = service.capture(SessionSource::Manual).expect("capture");
+        let snapshot = service
+            .capture(SessionSource::Manual, &TabLabels::default())
+            .expect("capture");
 
         assert_eq!(store.saved(), Some(snapshot));
     }
@@ -195,7 +201,7 @@ mod tests {
         let service = SessionService::new(&explorer, &store);
 
         let snapshot = service
-            .snapshot(SessionSource::Manual, 0)
+            .snapshot(SessionSource::Manual, 0, &TabLabels::default())
             .expect("snapshot");
         assert_eq!(snapshot.windows.len(), 1);
         assert_eq!(snapshot.windows[0].tabs[0].location, loc(r"C:\Windows"));
@@ -210,7 +216,7 @@ mod tests {
         let service = SessionService::new(&explorer, &store);
 
         let snapshot = service
-            .snapshot(SessionSource::Manual, 0)
+            .snapshot(SessionSource::Manual, 0, &TabLabels::default())
             .expect("snapshot");
         assert_eq!(snapshot.windows.len(), 1);
         assert_eq!(snapshot.windows[0].tabs[0].location, loc(r"C:\Windows"));
@@ -228,7 +234,7 @@ mod tests {
         let service = SessionService::new(&explorer, &store);
 
         let snapshot = service
-            .snapshot(SessionSource::Manual, 0)
+            .snapshot(SessionSource::Manual, 0, &TabLabels::default())
             .expect("snapshot");
         assert_eq!(snapshot.windows[0].active_tab, 1);
     }
@@ -245,7 +251,7 @@ mod tests {
         let service = SessionService::new(&explorer, &store);
 
         let snapshot = service
-            .snapshot(SessionSource::Manual, 0)
+            .snapshot(SessionSource::Manual, 0, &TabLabels::default())
             .expect("snapshot");
         assert_eq!(snapshot.windows[0].active_tab, 0);
     }
@@ -257,7 +263,9 @@ mod tests {
         store.fail_save = true;
         let service = SessionService::new(&explorer, &store);
 
-        let error = service.capture(SessionSource::Auto).expect_err("must fail");
+        let error = service
+            .capture(SessionSource::Auto, &TabLabels::default())
+            .expect_err("must fail");
         assert!(matches!(error, SessionError::Store(_)));
     }
 

@@ -8,6 +8,7 @@ use wxp_explorer::ExplorerClient;
 use wxp_store::{FileSessionStore, Paths, read_json, write_json};
 
 use crate::cli::SessionCommand;
+use crate::labels::live_labels;
 use crate::restore_ui::{describe_geometry, placement_name, run_restore};
 
 pub fn run(paths: &Paths, command: SessionCommand) -> anyhow::Result<ExitCode> {
@@ -41,7 +42,8 @@ fn capture(paths: &Paths, out: Option<&Path>) -> anyhow::Result<ExitCode> {
     let service = SessionService::new(&client, &store);
 
     let started = Instant::now();
-    let snapshot = service.capture(SessionSource::Manual)?;
+    let labels = live_labels(paths);
+    let snapshot = service.capture(SessionSource::Manual, &labels)?;
     let elapsed = started.elapsed();
 
     if let Some(out) = out {
@@ -120,7 +122,7 @@ fn restore(
         restore_bounds: !no_bounds,
         activate_last: true,
     };
-    run_restore(&client, &snapshot.windows, &policy, dry_run, yes)
+    run_restore(&client, paths, &snapshot.windows, &policy, dry_run, yes)
 }
 
 fn load_snapshot(paths: &Paths, file: Option<&Path>) -> anyhow::Result<Option<SessionSnapshot>> {
@@ -169,8 +171,12 @@ fn print_snapshot(snapshot: &SessionSnapshot) {
                 .as_deref()
                 .map(|alias| format!("[{alias}] "))
                 .unwrap_or_default();
+            let color = tab
+                .color
+                .map(|color| format!("  color={}", color.as_str()))
+                .unwrap_or_default();
             println!(
-                "    {marker} {tab_index}: {alias}{}  (\"{}\")",
+                "    {marker} {tab_index}: {alias}{}  (\"{}\"){color}",
                 tab.location.as_navigate_arg(),
                 tab.title
             );

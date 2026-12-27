@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::alias::{TabColor, TabLabel, TabLabels};
 use super::{DomainError, Location, MonitorId, PixelRect, Placement, TabSlot, WindowHandle};
 
 /// Seconds since the Unix epoch.
@@ -24,6 +25,9 @@ pub struct TabSnapshot {
     /// User-defined name shown by WinExplorer+.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// User-defined tab color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TabColor>,
 }
 
 impl TabSnapshot {
@@ -32,6 +36,7 @@ impl TabSnapshot {
             location,
             title: title.into(),
             alias: None,
+            color: None,
         }
     }
 
@@ -47,6 +52,27 @@ impl TabSnapshot {
             )?),
         };
         Ok(())
+    }
+
+    pub fn set_color(&mut self, color: Option<TabColor>) {
+        self.color = color;
+    }
+
+    pub fn apply_label(&mut self, label: &TabLabel) -> Result<(), DomainError> {
+        self.set_alias(label.alias.as_deref())?;
+        self.color = label.color;
+        Ok(())
+    }
+
+    pub fn label(&self) -> TabLabel {
+        TabLabel {
+            alias: self.alias.clone(),
+            color: self.color,
+        }
+    }
+
+    pub fn has_label(&self) -> bool {
+        self.alias.is_some() || self.color.is_some()
     }
 }
 
@@ -175,6 +201,23 @@ pub struct ObservedTab {
     pub title: String,
 }
 
+/// Converts observed tabs to snapshots and attaches matching live labels.
+pub fn snapshot_tabs(
+    observed: Vec<ObservedTab>,
+    labels: &TabLabels,
+) -> Result<Vec<TabSnapshot>, DomainError> {
+    observed
+        .into_iter()
+        .map(|tab| {
+            let mut snapshot = TabSnapshot::new(tab.location, tab.title);
+            if let Some(label) = labels.get(tab.slot, &snapshot.location) {
+                snapshot.apply_label(label)?;
+            }
+            Ok(snapshot)
+        })
+        .collect()
+}
+
 /// A window as observed right now (not persisted).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowInfo {
@@ -252,6 +295,7 @@ mod tests {
     fn round_trips_session() {
         let mut second = tab(r"C:\Users");
         second.set_alias(Some("Дом")).expect("alias");
+        second.set_color(Some(TabColor::Green));
         let window = WindowSnapshot::new(vec![tab(r"C:\Windows"), second], 1)
             .expect("window")
             .with_geometry(
@@ -266,6 +310,50 @@ mod tests {
         let back: SessionSnapshot = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(session, back);
         assert_eq!(back.tab_count(), 2);
+        assert_eq!(back.windows[0].tabs[1].alias.as_deref(), Some("Дом"));
+        assert_eq!(back.windows[0].tabs[1].color, Some(TabColor::Green));
+    }
+
+    #[test]
+    fn snapshot_tabs_attaches_matching_labels() {
+        let window = WindowHandle::new(0x20).expect("handle");
+        let first = ObservedTab {
+            slot: TabSlot { window, index: 0 },
+            location: Location::parse(r"C:\Windows").expect("location"),
+            title: "Windows".to_owned(),
+        };
+        let second = ObservedTab {
+            slot: TabSlot { window, index: 1 },
+            location: Location::parse(r"C:\Users").expect("location"),
+            title: "Users".to_owned(),
+        };
+        let mut labels = TabLabels::default();
+        labels.insert(
+            first.slot,
+            first.location.clone(),
+            TabLabel::new(Some("System"), Some(TabColor::Blue)).expect("label"),
+        );
+        labels.insert(
+            second.slot,
+            second.location.clone(),
+            TabLabel::new(None, Some(TabColor::Red)).expect("label"),
+        );
+        let snapshots = snapshot_tabs(vec![first, second], &labels).expect("snapshots");
+        assert_eq!(snapshots[0].alias.as_deref(), Some("System"));
+        assert_eq!(snapshots[0].color, Some(TabColor::Blue));
+        assert_eq!(snapshots[1].alias, None);
+        assert_eq!(snapshots[1].color, Some(TabColor::Red));
+
+        let unlabeled = snapshot_tabs(
+            vec![ObservedTab {
+                slot: TabSlot { window, index: 0 },
+                location: Location::parse(r"C:\Other").expect("location"),
+                title: "Other".to_owned(),
+            }],
+            &labels,
+        )
+        .expect("unlabeled");
+        assert!(!unlabeled[0].has_label());
     }
 
     #[test]

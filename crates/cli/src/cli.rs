@@ -152,4 +152,17 @@ pub enum PresetCommand {
         #[arg(long)]
         clear: bool,
     },
+    /// Set or clear a tab color inside a preset.
+    Color {
+        /// Preset name, id or id prefix.
+        query: String,
+        /// Zero-based tab index across the preset (windows in order, tabs in order).
+        tab_index: usize,
+        /// Color name (red, orange, yellow, green, teal, blue, purple, gray); `-` clears it.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        color: Option<String>,
+        /// Clear the color instead of setting one.
+        #[arg(long)]
+        clear: bool,
+    },
 }

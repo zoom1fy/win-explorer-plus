@@ -134,8 +134,9 @@ impl Location {
 ```rust
 pub struct TabSnapshot {
     pub location: Location,
-    pub title: String,          // наблюдаемое имя, только для UI/диагностики
-    pub alias: Option<String>,  // наше имя (переименование)
+    pub title: String,                // наблюдаемое имя, только для UI/диагностики
+    pub alias: Option<String>,        // наше имя (переименование)
+    pub color: Option<TabColor>,      // наш цвет вкладки
 }
 
 pub struct WindowSnapshot {
@@ -223,6 +224,16 @@ pub fn reconcile_locations(old: &[Location], new: &[Location]) -> Vec<Option<usi
 ```
 
 Функции чистые (`wxp-core::domain::alias`), сравнивают локации через `Location::same_target` (пути без учёта регистра) и покрыты тестами. Сейчас `reconcile_locations` используется в `tab_index.rs` для переноса live-алиасов при вставке/удалении/переупорядочивании вкладок; вставшая на место вкладка сохраняет алиас при навигации (если размер полосы не изменился и слот не сопоставлен с другой позицией). Persisted-формат — schema 2: `AliasSnapshot { schema, aliases: [TabAliasRecord { window, index, location, alias, color }] }` (`aliases.json`); `TabColor` — 8 вариантов; schema 1 читается со старым набором полей.
+
+Общий тип метки вкладки — `TabLabel { alias, color }`; `TabSnapshot` (сессии и пресеты),
+`TabAliasRecord` (`aliases.json`) и runtime `TabEntry` используют одни и те же поля и
+валидацию. `TabLabels` — lookup по `TabSlot` с проверкой `Location::same_target`:
+desktop-кэш `TabCache::labels()` и `AliasesSnapshot` из CLI отдают его в
+`SessionService::capture/snapshot` и `PresetService::save_current/save_window`, а
+`snapshot_tabs()` переносит alias/color в сохраняемый `TabSnapshot`. При восстановлении
+desktop `DesktopSink` применяет метки из `WindowSnapshot` к новым `HWND` через
+`apply_snapshot_labels()` и сохраняет `aliases.json`; CLI делает то же через
+`persist_restored_labels()`.
 
 ---
 
@@ -499,7 +510,7 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool
 %APPDATA%\WinExplorerPlus\
 ├─ settings.json
 ├─ session.json
-├─ aliases.json           # live-алиасы вкладок: window + index + location + alias
+├─ aliases.json           # live-алиасы/цвета вкладок: window + index + location + alias + color
 ├─ sessions\              # ring из 5 последних: <millis>-<seq>.json
 ├─ presets\
 │  └─ <uuid>.json         # один файл на пресет, имя = id
