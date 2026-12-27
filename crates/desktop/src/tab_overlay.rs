@@ -70,19 +70,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, GW_HWNDPREV, GWLP_HWNDPARENT, GWLP_USERDATA,
-    GetClientRect, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
-    HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE,
-    PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE,
-    WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_THICKFRAME,
+    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GW_HWNDPREV, GWLP_HWNDPARENT,
+    GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    HTCAPTION, HTCLIENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG,
+    MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
+    RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CHAR,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
 use wxp_core::{
@@ -114,14 +116,21 @@ const ALIAS_EDITOR_CLASS: &str = "WxpTabAliasEditor";
 const ALIAS_EDITOR_TITLE: &str = "WinExplorer+ Alias";
 const WAKE_CLASS: &str = "WxpTabOverlayWake";
 const WAKE_TITLE: &str = "WinExplorer+ Overlay Wake";
-const WAKE_MESSAGE: u32 = WM_APP + 1;
 
 /// Handle of the overlay thread's hidden wake window, read by the WinEvent
-/// callback (which runs on that same thread) to post location-change wakes.
+/// callback to post window-event wakes.
 static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(16);
-const EMPTY_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
+/// Safety-net poll while overlay windows exist: recovers missed WinEvents,
+/// cloak/DPI/theme changes and keeps slow state checks fresh. Theme changes
+/// have no dedicated hook, so they are picked up on the next update — within
+/// about one second while overlays are open.
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+/// Cheaper safety-net poll before any overlay window exists.
+const EMPTY_FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(2000);
+/// Active animation cadence while `update()` reports motion/animation
+/// (~120 Hz). Move/resize itself is driven by WinEvents, so the old 1 ms
+/// polling is no longer needed; 8 ms still keeps hover/layout tweens smooth.
+const ANIMATION_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const MOTION_HOLD: Duration = Duration::from_millis(120);
 const SETTLE_DELAY: Duration = Duration::from_millis(70);
 const GEOMETRY_FALLBACK: Duration = Duration::from_secs(5);
@@ -177,6 +186,19 @@ enum OverlayEvent {
     FocusTarget {
         target_raw: isize,
     },
+}
+
+/// Sends `OverlayEvent`s from worker threads and wakes the overlay thread
+/// immediately, so completion does not wait for the fallback poll.
+#[derive(Clone)]
+struct EventSender(Sender<OverlayEvent>);
+
+impl EventSender {
+    fn send(&self, event: OverlayEvent) {
+        if self.0.send(event).is_ok() {
+            win::post_overlay_wake(WAKE_HWND.load(Ordering::Acquire), 0);
+        }
+    }
 }
 
 /// Hovered overlay tab worth showing in the shared native tooltip: a tab with
@@ -2242,7 +2264,7 @@ struct OverlayApp {
     editor: Option<AliasEditor>,
     menu: Option<ActiveMenu>,
     hinstance: HINSTANCE,
-    events_tx: Sender<OverlayEvent>,
+    events_tx: EventSender,
     hover: OverlayHoverRegistry,
     theme_dark: bool,
     last_theme_check: Instant,
@@ -2252,8 +2274,15 @@ struct OverlayApp {
 }
 
 impl OverlayApp {
-    fn note_location_change(&mut self, target_raw: isize) {
-        if self.windows.contains_key(&target_raw) {
+    /// Handles a wake-window message: `0` is a generic wake (cache change,
+    /// worker event); any other handle only wakes when it is a tracked target
+    /// (existing overlay or desired window awaiting creation), so unrelated
+    /// global WinEvents never trigger a full update pass.
+    fn note_wake(&mut self, target_raw: isize) {
+        if target_raw == 0
+            || self.windows.contains_key(&target_raw)
+            || self.desired.contains_key(&target_raw)
+        {
             self.wake = true;
         }
     }
@@ -2523,7 +2552,7 @@ impl OverlayApp {
                         }
                         _ => None,
                     };
-                    let _ = tx.send(OverlayEvent::Geometry {
+                    tx.send(OverlayEvent::Geometry {
                         window_raw: raw,
                         request_rect,
                         result,
@@ -3593,14 +3622,14 @@ impl OverlayApp {
                 Ok(()) => {
                     // Focus is restored on the overlay thread after activation
                     // so a newly opened inline alias editor is not defocused.
-                    let _ = tx.send(OverlayEvent::FocusTarget { target_raw });
+                    tx.send(OverlayEvent::FocusTarget { target_raw });
                 }
                 Err(error) => {
                     tracing::warn!(%error, window = %window, index = tab_index, "tab overlay: activate failed");
                     let _ = refresh_index(client.as_ref(), &tab_index_cache);
                 }
             }
-            let _ = tx.send(OverlayEvent::Refresh { overlay_hwnd: None });
+            tx.send(OverlayEvent::Refresh { overlay_hwnd: None });
         });
     }
 
@@ -3626,7 +3655,7 @@ impl OverlayApp {
                     tracing::warn!(%error, window = %window, index = tab_index, "tab overlay: close failed");
                 }
             }
-            let _ = tx.send(OverlayEvent::Refresh { overlay_hwnd: None });
+            tx.send(OverlayEvent::Refresh { overlay_hwnd: None });
         });
     }
 
@@ -3644,7 +3673,7 @@ impl OverlayApp {
         let tx = self.events_tx.clone();
         thread::spawn(move || {
             let Some(window) = WindowHandle::new(target_raw) else {
-                let _ = tx.send(OverlayEvent::Refresh {
+                tx.send(OverlayEvent::Refresh {
                     overlay_hwnd: Some(overlay_hwnd_raw),
                 });
                 return;
@@ -3657,7 +3686,7 @@ impl OverlayApp {
                     tracing::warn!(%error, window = %window, "tab overlay: open tab failed");
                 }
             }
-            let _ = tx.send(OverlayEvent::Refresh {
+            tx.send(OverlayEvent::Refresh {
                 overlay_hwnd: Some(overlay_hwnd_raw),
             });
         });
@@ -3686,7 +3715,10 @@ impl HiResTimer {
 
     fn sleep(&self, duration: Duration) {
         let Some(handle) = self.handle else {
-            thread::sleep(duration);
+            let ms = u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: waits for any queued message on this thread up to `ms`,
+            // without handles; `ms` is clamped to at least 1.
+            let _ = unsafe { MsgWaitForMultipleObjects(None, false, ms.max(1), QS_ALLINPUT) };
             return;
         };
         let ticks = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128 / 2) as i64;
@@ -3704,49 +3736,74 @@ impl HiResTimer {
     }
 }
 
-struct LocationHook {
-    hook: HWINEVENTHOOK,
+/// WinEvent ranges that wake the overlay thread for tracked Explorer windows:
+/// show/hide/destroy, minimize start/end, move/resize, virtual-desktop
+/// cloaking and foreground Z-order changes.
+const WINDOW_EVENT_RANGES: [(u32, u32); 5] = [
+    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+    (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+];
+
+struct WindowHooks {
+    hooks: Vec<HWINEVENTHOOK>,
 }
 
-impl LocationHook {
+impl WindowHooks {
     fn install() -> Option<Self> {
-        // SAFETY: installs an out-of-context hook whose callback only reads
-        // the wake-window atomic and posts a message to our own thread.
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                None,
-                Some(location_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        };
-        (!hook.0.is_null()).then_some(Self { hook })
+        let mut hooks = Vec::with_capacity(WINDOW_EVENT_RANGES.len());
+        for (event_min, event_max) in WINDOW_EVENT_RANGES {
+            // SAFETY: installs an out-of-context hook whose callback only reads
+            // the wake-window atomic and posts a message to our own thread.
+            let hook = unsafe {
+                SetWinEventHook(
+                    event_min,
+                    event_max,
+                    None,
+                    Some(window_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if hook.0.is_null() {
+                tracing::warn!(
+                    event_min,
+                    event_max,
+                    "tab overlay: SetWinEventHook failed for event range"
+                );
+            } else {
+                hooks.push(hook);
+            }
+        }
+        (!hooks.is_empty()).then_some(Self { hooks })
     }
 }
 
-impl Drop for LocationHook {
+impl Drop for WindowHooks {
     fn drop(&mut self) {
-        // SAFETY: unhooks the live hook created in `install`.
-        let _ = unsafe { UnhookWinEvent(self.hook) };
+        for hook in self.hooks.drain(..) {
+            // SAFETY: unhooks a live hook created in `install` exactly once.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
     }
 }
 
-unsafe extern "system" fn location_event_proc(
+/// Out-of-context WinEvent callback (runs on the overlay thread during its
+/// message pump). Posts the event's window handle to the wake window instead
+/// of calling `update()` directly; the wake window filters unrelated windows.
+unsafe extern "system" fn window_event_proc(
     _hook: HWINEVENTHOOK,
-    event: u32,
+    _event: u32,
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if event != EVENT_OBJECT_LOCATIONCHANGE
-        || id_object != OBJID_WINDOW.0
-        || id_child != CHILDID_SELF as i32
-    {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.0.is_null() {
         return;
     }
     let wake_raw = WAKE_HWND.load(Ordering::Acquire);
@@ -3754,13 +3811,13 @@ unsafe extern "system" fn location_event_proc(
         return;
     }
     // SAFETY: the wake window belongs to this thread and is destroyed only
-    // after this hook is unhooked; `hwnd` comes from the event callback.
+    // after these hooks are unhooked; `hwnd` comes from the event callback.
     let _ = unsafe {
         PostMessageW(
             Some(win::hwnd(wake_raw)),
-            WAKE_MESSAGE,
+            win::OVERLAY_WAKE_MESSAGE,
             WPARAM(0),
-            LPARAM(hwnd.0 as isize),
+            LPARAM(win::raw(hwnd)),
         )
     };
 }
@@ -3801,6 +3858,25 @@ pub(crate) fn register_overlay_menu_class(hinstance: HINSTANCE) -> anyhow::Resul
         anyhow::bail!("RegisterClassExW(context menu) failed");
     }
     Ok(())
+}
+
+/// Delay from the current update to the next scheduled tick: animation frames
+/// only while `update()` reported motion/animation, otherwise the rare
+/// fallback safety-net poll (cheaper before any overlay window exists).
+fn poll_interval(busy: bool, has_windows: bool) -> Duration {
+    if busy {
+        ANIMATION_POLL_INTERVAL
+    } else if has_windows {
+        FALLBACK_POLL_INTERVAL
+    } else {
+        EMPTY_FALLBACK_POLL_INTERVAL
+    }
+}
+
+/// Whether this loop iteration must run the full overlay `update()` pass:
+/// an explicit wake, a handled worker event, or the scheduled deadline.
+fn update_due(wake: bool, handled_event: bool, now: Instant, next_tick: Instant) -> bool {
+    wake || handled_event || now >= next_tick
 }
 
 fn run(
@@ -3913,14 +3989,14 @@ fn run(
         factory,
         write_factory,
         client,
-        tab_index,
+        tab_index: Arc::clone(&tab_index),
         paths,
         windows: HashMap::new(),
         desired: HashMap::new(),
         editor: None,
         menu: None,
         hinstance,
-        events_tx,
+        events_tx: EventSender(events_tx),
         hover,
         theme_dark: system_uses_dark_theme(),
         last_theme_check: now,
@@ -3954,13 +4030,21 @@ fn run(
             return;
         }
     };
-    WAKE_HWND.store(win::raw(wake_hwnd), Ordering::Release);
-    let location_hook = LocationHook::install();
-    if location_hook.is_none() {
-        tracing::warn!("tab overlay: SetWinEventHook failed; using polling only");
+    let wake_raw = win::raw(wake_hwnd);
+    WAKE_HWND.store(wake_raw, Ordering::Release);
+    {
+        let cache = tab_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.set_overlay_wake(wake_raw);
+    }
+    let window_hooks = WindowHooks::install();
+    if window_hooks.is_none() {
+        tracing::warn!("tab overlay: SetWinEventHook failed; using fallback polling only");
     }
     let timer = HiResTimer::new();
     let mut message = MSG::default();
+    let mut next_tick = Instant::now();
     loop {
         // SAFETY: standard non-blocking pump of messages for this thread's overlay windows.
         unsafe {
@@ -3972,32 +4056,42 @@ fn run(
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let mut had_event = false;
+        let mut handled_event = false;
         while let Ok(event) = events_rx.try_recv() {
             // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by this thread.
             unsafe {
                 (&mut *app_ptr).handle_event(event, Instant::now());
             }
-            had_event = true;
+            handled_event = true;
         }
         let now = Instant::now();
         // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by this thread.
-        let (busy, woke) = unsafe {
+        let (due, busy, has_windows) = unsafe {
             let app = &mut *app_ptr;
-            let woke = std::mem::take(&mut app.wake);
-            (app.update(now), woke)
+            let wake = std::mem::take(&mut app.wake);
+            let due = update_due(wake, handled_event, now, next_tick);
+            let busy = if due { app.update(now) } else { false };
+            (due, busy, !app.windows.is_empty())
         };
-        let delay = if busy || had_event || woke {
-            ACTIVE_POLL_INTERVAL
-        } else if unsafe { (&*app_ptr).windows.is_empty() } {
-            EMPTY_POLL_INTERVAL
-        } else {
-            IDLE_POLL_INTERVAL
-        };
-        timer.sleep(delay);
+        if due {
+            next_tick = now + poll_interval(busy, has_windows);
+        }
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let delay = next_tick.saturating_duration_since(Instant::now());
+        if !delay.is_zero() {
+            timer.sleep(delay);
+        }
     }
-    drop(location_hook);
+    drop(window_hooks);
     WAKE_HWND.store(0, Ordering::Release);
+    {
+        let cache = tab_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.set_overlay_wake(0);
+    }
     // SAFETY: destroys our own hidden wake window while `app` is still alive.
     let _ = unsafe { DestroyWindow(wake_hwnd) };
     // Destroying the menu, editor and overlays while `app` is still alive keeps
@@ -4195,13 +4289,13 @@ unsafe extern "system" fn overlay_wake_wnd_proc(
         // SAFETY: default handling for WM_NCCREATE.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    if msg == WAKE_MESSAGE {
+    if msg == win::OVERLAY_WAKE_MESSAGE {
         let app_ptr = editor_app_pointer(hwnd);
         if !app_ptr.is_null() {
             // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the
             // overlay thread (this callback runs on that same thread).
             let app = unsafe { &mut *app_ptr };
-            app.note_location_change(lparam.0);
+            app.note_wake(lparam.0);
         }
         return LRESULT(0);
     }
@@ -4272,27 +4366,33 @@ unsafe extern "system" fn overlay_menu_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.wake = true;
             app.menu_left_up(hwnd, x, y);
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            app.wake = true;
             app.menu_key(hwnd, wparam.0 as u32);
             LRESULT(0)
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
+            app.wake = true;
             app.menu_activate(hwnd, active);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
+            app.wake = true;
             app.menu_kill_focus(hwnd);
             LRESULT(0)
         }
         WM_CLOSE => {
+            app.wake = true;
             app.menu_close_request(hwnd);
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            app.wake = true;
             app.menu_dpi_changed();
             LRESULT(0)
         }
@@ -4366,7 +4466,9 @@ unsafe extern "system" fn alias_editor_wnd_proc(
             if !app_ptr.is_null() {
                 // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
                 unsafe {
-                    (&mut *app_ptr).editor_input_char(hwnd, wparam.0 as u32);
+                    let app = &mut *app_ptr;
+                    app.editor_input_char(hwnd, wparam.0 as u32);
+                    app.wake = true;
                 }
             }
             LRESULT(0)
@@ -4375,7 +4477,9 @@ unsafe extern "system" fn alias_editor_wnd_proc(
             if !app_ptr.is_null() {
                 // SAFETY: `app_ptr` points to the live Box<OverlayApp> owned by the overlay thread.
                 unsafe {
-                    (&mut *app_ptr).editor_key(hwnd, wparam.0 as u32);
+                    let app = &mut *app_ptr;
+                    app.editor_key(hwnd, wparam.0 as u32);
+                    app.wake = true;
                 }
             }
             LRESULT(0)
@@ -4399,6 +4503,7 @@ unsafe extern "system" fn alias_editor_wnd_proc(
                     editor.focus_acquired = true;
                     editor.focus_lost = false;
                 }
+                app.wake = true;
             }
             LRESULT(0)
         }
@@ -4412,6 +4517,7 @@ unsafe extern "system" fn alias_editor_wnd_proc(
                         editor.focus_lost = true;
                     }
                 }
+                app.wake = true;
             }
             LRESULT(0)
         }
@@ -4422,6 +4528,7 @@ unsafe extern "system" fn alias_editor_wnd_proc(
                 if let Some(editor) = app.editor.as_mut().filter(|editor| editor.hwnd == hwnd) {
                     editor.focus_lost = true;
                 }
+                app.wake = true;
             }
             LRESULT(0)
         }
@@ -4489,16 +4596,19 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.wake = true;
             app.handle_mouse_move(hwnd, x, y);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            app.wake = true;
             app.handle_mouse_leave(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.wake = true;
             app.handle_left_down(hwnd, x, y);
             LRESULT(0)
         }
@@ -4506,23 +4616,27 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_LBUTTONDBLCLK => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.wake = true;
             app.handle_left_double_click(hwnd, x, y);
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.wake = true;
             app.handle_middle_down(hwnd, x, y);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            app.wake = true;
             app.handle_mouse_wheel(hwnd, delta);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.wake = true;
             app.handle_right_click(hwnd, x, y);
             LRESULT(0)
         }
@@ -4540,6 +4654,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 }
             };
+            app.wake = true;
             app.handle_context_menu(hwnd, point);
             LRESULT(0)
         }
@@ -4726,6 +4841,8 @@ impl TabOverlayHandle {
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.active.store(false, Ordering::SeqCst);
+        // Wake the loop out of its fallback/event wait so stop() joins quickly.
+        win::post_overlay_wake(WAKE_HWND.load(Ordering::Acquire), 0);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -5189,5 +5306,36 @@ mod tests {
         let clamped = editor_rect(placed, edge, 1.0);
         assert_eq!(clamped.x + clamped.w, placed.x + placed.w);
         assert_eq!(clamped.x, placed.x + placed.w - clamped.w);
+    }
+
+    #[test]
+    fn loop_updates_only_on_wake_event_or_deadline() {
+        let base = Instant::now();
+        let deadline = base + FALLBACK_POLL_INTERVAL;
+        let before = base + Duration::from_millis(999);
+        let cases = [
+            (false, false, before, false),
+            (true, false, before, true),
+            (false, true, before, true),
+            (false, false, deadline, true),
+        ];
+        for (wake, event, now, expected) in cases {
+            assert_eq!(
+                update_due(wake, event, now, deadline),
+                expected,
+                "wake={wake} event={event} now={now:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_poll_is_rare_and_animation_poll_runs_only_while_busy() {
+        let animation = poll_interval(true, true);
+        let idle = poll_interval(false, true);
+        let empty = poll_interval(false, false);
+        assert!(animation < Duration::from_millis(20));
+        assert!(idle >= Duration::from_secs(1));
+        assert!(empty >= idle);
+        assert_eq!(poll_interval(true, false), animation);
     }
 }

@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use uuid::Uuid;
 use wxp_core::{
@@ -11,6 +12,8 @@ use wxp_core::{
 };
 use wxp_explorer::ExplorerClient;
 use wxp_store::{FileAliasStore, Paths};
+
+use crate::win;
 
 /// One tab as shown in the palette and the overlay strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +81,10 @@ pub(crate) struct TabCache {
     tabs: Vec<TabEntry>,
     pending_aliases: Vec<TabAliasRecord>,
     revision: u64,
+    /// Raw handle of the overlay thread's hidden wake window (`0` when the
+    /// overlay thread is not running). Mutations post a wake there so the
+    /// overlay updates immediately instead of waiting for the fallback poll.
+    overlay_wake: AtomicIsize,
 }
 
 impl TabCache {
@@ -89,8 +96,14 @@ impl TabCache {
         self.revision
     }
 
+    /// Registers the overlay thread's wake window; `0` clears it on shutdown.
+    pub(crate) fn set_overlay_wake(&self, wake_hwnd_raw: isize) {
+        self.overlay_wake.store(wake_hwnd_raw, Ordering::Release);
+    }
+
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        win::post_overlay_wake(self.overlay_wake.load(Ordering::Acquire), 0);
     }
 
     pub(crate) fn set_pending_aliases(&mut self, aliases: Vec<TabAliasRecord>) {
@@ -263,7 +276,7 @@ pub(crate) fn set_tab_alias(
         return true;
     }
     entry.alias = alias;
-    cache.revision = cache.revision.wrapping_add(1);
+    cache.touch();
     true
 }
 
@@ -285,7 +298,7 @@ pub(crate) fn set_tab_color(
         return true;
     }
     entry.color = color;
-    cache.revision = cache.revision.wrapping_add(1);
+    cache.touch();
     true
 }
 
@@ -310,7 +323,7 @@ pub(crate) fn set_active_tab(
         }
     }
     if changed {
-        cache.revision = cache.revision.wrapping_add(1);
+        cache.touch();
     }
     changed
 }
@@ -574,6 +587,7 @@ mod tests {
             ],
             pending_aliases: Vec::new(),
             revision: 0,
+            ..TabCache::default()
         });
 
         remove_tab(&cache, window, 1);
@@ -702,6 +716,7 @@ mod tests {
             tabs: vec![tab(0, "A", r"C:\A")],
             pending_aliases: Vec::new(),
             revision: 0,
+            ..TabCache::default()
         });
 
         assert!(set_tab_color(
@@ -750,6 +765,7 @@ mod tests {
             ],
             pending_aliases: Vec::new(),
             revision: 0,
+            ..TabCache::default()
         };
         let records = cache.alias_records();
         assert_eq!(records.len(), 2);
@@ -760,5 +776,82 @@ mod tests {
         assert_eq!(records[1].index, 2);
         assert_eq!(records[1].alias, None);
         assert_eq!(records[1].color, Some(TabColor::Purple));
+    }
+
+    #[test]
+    fn cache_mutation_wakes_the_registered_overlay_window() {
+        use windows::Win32::Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, MSG, PM_REMOVE,
+            PeekMessageW, RegisterClassExW, WINDOW_EX_STYLE, WNDCLASS_STYLES, WNDCLASSEXW,
+            WS_POPUP,
+        };
+        use windows::core::PCWSTR;
+
+        unsafe extern "system" fn wake_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: default handling for our message-only test window.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class_name: Vec<u16> = "WxpTabCacheWakeTest\0".encode_utf16().collect();
+        let title: Vec<u16> = "WinExplorer+ cache wake test\0".encode_utf16().collect();
+        // SAFETY: a null module name requests this executable's module handle.
+        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.expect("module handle");
+        let hinstance = HINSTANCE(module.0);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(wake_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: `wc` is fully initialized with cbSize and a valid class name.
+        let atom = unsafe { RegisterClassExW(&wc) };
+        assert!(atom != 0 || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS);
+        // SAFETY: creates a hidden message-only window that is never shown.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .expect("message-only window");
+
+        let cache = Mutex::new(TabCache::default());
+        cache.lock().expect("lock").set_overlay_wake(win::raw(hwnd));
+        cache.lock().expect("lock").set_pending_aliases(Vec::new());
+
+        let mut message = MSG::default();
+        // SAFETY: `message` is a valid out pointer; peeks only this test window.
+        let received = unsafe { PeekMessageW(&mut message, Some(hwnd), 0, 0, PM_REMOVE) };
+        assert!(received.as_bool());
+        assert_eq!(message.message, win::OVERLAY_WAKE_MESSAGE);
+        assert_eq!(message.lParam, LPARAM(0));
+
+        cache.lock().expect("lock").set_overlay_wake(0);
+        cache.lock().expect("lock").set_pending_aliases(Vec::new());
+        // SAFETY: `message` is a valid out pointer; peeks only this test window.
+        assert!(!unsafe { PeekMessageW(&mut message, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool());
+        // SAFETY: destroys our own test window.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }

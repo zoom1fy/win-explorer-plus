@@ -775,13 +775,26 @@ crates/desktop/src/
   сворачивание/восстановление мгновенные и вспышки нет.
   Поток оверлея не блокируется на UIA: геометрия и действия (`activate`, `close`,
   `open_tab`, `refresh_index`) выполняются в короткоживущих потоках и приходят
-  через `mpsc` (`OverlayEvent`). Ожидание — высокоточный waitable timer
-  (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) через `MsgWaitForMultipleObjects` с
-  `QS_ALLINPUT`: 16 мс в покое при видимых окнах, 50 мс без окон, 1 мс при
-  движении/анимации; сообщения (включая WinEvent-wakeup) прерывают ожидание сразу.
-  Out-of-context `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` постит wake в
-  скрытое окно `WxpTabOverlayWake` при перемещении/ресайзе целевого окна, поэтому
-  полоса обновляется без ожидания тика таймера. Из UIA-геометрии один раз извлекаются `StripInsets`
+  через `mpsc` (`OverlayEvent`); каждый `send` постит wake в скрытое окно
+  `WxpTabOverlayWake`, поэтому ожидание прерывается сразу. Ожидание — высокоточный
+  waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) через
+  `MsgWaitForMultipleObjects` с `QS_ALLINPUT`: поток спит до события и не опрашивает
+  окна постоянно. Out-of-context `SetWinEventHook` для `EVENT_OBJECT_LOCATIONCHANGE`
+  (move/resize), `EVENT_OBJECT_DESTROY/SHOW/HIDE`, `EVENT_SYSTEM_MINIMIZESTART/
+  MINIMIZEEND`, `EVENT_OBJECT_CLOAKED/UNCLOAKED` и `EVENT_SYSTEM_FOREGROUND` (Z-order)
+  с фильтром `OBJID_WINDOW`/`CHILDID_SELF` постит wake в `WxpTabOverlayWake`; окно
+  wake проверяет raw handle по отслеживаемым целевым окнам, поэтому чужие глобальные
+  WinEvent-ы не запускают полный `update()`, а изменение кэша вкладок
+  (`TabCache::touch()`) постит wake в зарегистрированное окно потока оверлея, так что
+  палитра/monitor/действия обновляют полосу без ожидания таймера. Свои сообщения
+  мыши/клавиатуры/фокуса/меню/редактора тоже выставляют `wake` и запускают `update()`
+  при необходимости (hover-анимации, клики, потеря фокуса редактором, закрытие меню).
+  Страховочный опрос — раз в 1000 мс при наличии окон оверлея (2000 мс, пока окон
+  нет): он ловит пропущенные WinEvent-ы, смену cloak/DPI и тему (у смены темы нет
+  отдельного хука, задержка обнаружения до ~1 с, а без окон до ~2 с). Активный кадр
+  анимации (`update()` вернул `busy`) — 8 мс (~120 Гц) только на время
+  hover/layout-анимации и `MOTION_HOLD`; само движение приходит WinEvent-ами и
+  обрабатывается сразу, без 1 мс опроса. Из UIA-геометрии один раз извлекаются `StripInsets`
   в DIP (отступы `TabView` от frame окна), после чего `tab_view` на каждом тике
   выводится из `GetWindowRect` — поэтому move/resize/maximize/unmaximize и смена DPI
   не ждут UIA и не накапливают ошибку ширины; при чистом движении раскладка не

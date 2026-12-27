@@ -5,10 +5,18 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::anyhow;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, SetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, WM_APP,
+};
 use windows::core::PCWSTR;
+
+/// Private message posted to the overlay thread's hidden wake window to
+/// interrupt its `MsgWaitForMultipleObjects` wait. `lparam` is `0` for a
+/// generic wake (cache/worker/stop) or a tracked target HWND raw value for a
+/// window-specific WinEvent wake.
+pub(crate) const OVERLAY_WAKE_MESSAGE: u32 = WM_APP + 1;
 
 /// NUL-terminated UTF-16 copy of `text`.
 pub fn wide(text: &str) -> Vec<u16> {
@@ -21,6 +29,25 @@ pub fn hwnd(raw: isize) -> HWND {
 
 pub fn raw(window: HWND) -> isize {
     window.0 as isize
+}
+
+/// Wakes the overlay thread by posting [`OVERLAY_WAKE_MESSAGE`] to its hidden
+/// wake window. A zero handle (overlay thread not started yet or already
+/// stopped) is a no-op.
+pub(crate) fn post_overlay_wake(wake_hwnd_raw: isize, target_hwnd_raw: isize) {
+    if wake_hwnd_raw == 0 {
+        return;
+    }
+    // SAFETY: `wake_hwnd_raw` is registered by the overlay thread for its
+    // lifetime; a stale handle only makes PostMessageW fail, which is ignored.
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd(wake_hwnd_raw)),
+            OVERLAY_WAKE_MESSAGE,
+            WPARAM(0),
+            LPARAM(target_hwnd_raw),
+        )
+    };
 }
 
 /// Brings `window` to the foreground. Returns `false` when Windows denies the
