@@ -66,6 +66,11 @@ impl Paths {
         self.root.join("corrupt")
     }
 
+    /// Downloads and verified update installers.
+    pub fn updates_dir(&self) -> PathBuf {
+        self.root.join("updates")
+    }
+
     /// Creates every directory the application needs. Idempotent.
     pub fn ensure(&self) -> Result<(), StoreError> {
         for dir in [
@@ -74,6 +79,7 @@ impl Paths {
             self.sessions_dir(),
             self.logs_dir(),
             self.corrupt_dir(),
+            self.updates_dir(),
         ] {
             fs::create_dir_all(&dir).map_err(|error| StoreError::io("create directory", &error))?;
         }
@@ -108,6 +114,7 @@ mod tests {
         assert_eq!(paths.aliases_file(), PathBuf::from(r"C:\data\aliases.json"));
         assert_eq!(paths.presets_dir(), PathBuf::from(r"C:\data\presets"));
         assert_eq!(paths.corrupt_dir(), PathBuf::from(r"C:\data\corrupt"));
+        assert_eq!(paths.updates_dir(), PathBuf::from(r"C:\data\updates"));
     }
 
     #[test]
@@ -119,5 +126,6 @@ mod tests {
         assert!(paths.presets_dir().is_dir());
         assert!(paths.logs_dir().is_dir());
         assert!(paths.corrupt_dir().is_dir());
+        assert!(paths.updates_dir().is_dir());
     }
 }

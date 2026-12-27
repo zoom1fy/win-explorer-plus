@@ -22,6 +22,7 @@ wxp-core.workspace = true
 wxp-explorer.workspace = true
 wxp-logging.workspace = true
 wxp-store.workspace = true
+wxp-update.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 uuid.workspace = true

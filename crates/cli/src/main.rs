@@ -10,10 +10,20 @@ mod platform;
 mod preset;
 mod restore_ui;
 mod session;
+mod update;
 
 const LOG_FILTER: &str = "wxp=info,wxp_core=info,wxp_store=info,wxp_explorer=info";
 
 fn main() -> ExitCode {
+    if let Some(result) = wxp_update::finish_update_helper(std::env::args_os().skip(1)) {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("wxp: could not relaunch after updating: {error:#}");
+                ExitCode::from(1)
+            }
+        };
+    }
     platform::init();
     match run() {
         Ok(code) => code,
@@ -39,5 +49,6 @@ fn run() -> anyhow::Result<ExitCode> {
         }
         cli::Command::Session { command } => session::run(&paths, command),
         cli::Command::Preset { command } => preset::run(&paths, command),
+        cli::Command::Update { command } => update::run(&paths, command),
     }
 }

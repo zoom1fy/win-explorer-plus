@@ -43,6 +43,7 @@ mod tab_colors;
 mod tab_index;
 mod tab_overlay;
 mod tray;
+mod updater;
 mod win;
 mod window_picker;
 
@@ -53,6 +54,18 @@ const SHOW_SETTINGS_MESSAGE: &str = "WinExplorerPlus.ShowSettings";
 const LOG_FILTER: &str = "wxp_desktop=info,wxp_core=info,wxp_store=info,wxp_explorer=info";
 
 fn main() -> std::process::ExitCode {
+    if let Some(result) = wxp_update::finish_update_helper(std::env::args_os().skip(1)) {
+        if let Err(error) = result {
+            message_dialog::error(
+                None,
+                "WinExplorer+ update",
+                &format!("WinExplorer+ could not relaunch after updating:\n{error:#}"),
+            );
+            return std::process::ExitCode::from(1);
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
+
     // SAFETY: affects only this process; an error (context already set) is harmless.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

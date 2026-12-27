@@ -16,3 +16,5 @@ pub const WM_APP_PALETTE_REFRESH: u32 = WM_APP + 5;
 pub const WM_APP_RESTORE_PROGRESS: u32 = WM_APP + 6;
 /// lParam is a `Box<SavePresetCandidates>` pointer; choose or save a preset.
 pub const WM_APP_SAVE_PRESET_CANDIDATES: u32 = WM_APP + 7;
+/// lParam is a `Box<UpdateEvent>` pointer; apply an update check result.
+pub const WM_APP_UPDATE: u32 = WM_APP + 8;

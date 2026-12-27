@@ -27,6 +27,7 @@ crates/core       domain + ports + services   (no Windows, no I/O, no UI)
 crates/logging    shared tracing init         (file + stderr)
 crates/store      JSON persistence            (implements PresetStore/SessionStore, aliases.json)
 crates/explorer   COM + UI Automation + Win32 (implements Explorer)
+crates/update     auto-update adapter: release API, WinHTTP, SHA-256, installer launch
 crates/cli        `wxp` binary, composition root
 crates/desktop    `wxp-desktop` tray app, palette, alias tooltip, tab-strip overlay
 installer/        Inno Setup 6 installer script

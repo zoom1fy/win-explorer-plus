@@ -62,6 +62,8 @@ UI Automation APIs, then restores them on demand.
   misbehave; the tray, palette, sessions and presets keep working.
 - **Custom UI** — palette, settings window and confirmation dialogs are native
   Direct2D/DirectWrite windows with dark/light theme and DPI scaling.
+- **Auto-update** — checks GitHub Releases and can install the latest version
+  from the tray menu or settings.
 
 ## Requirements
 
@@ -185,6 +187,7 @@ crates/
   logging/    shared tracing setup
   store/      JSON storage, atomic writes and settings
   explorer/   COM, UI Automation and Win32 adapter
+  update/     auto-update adapter: WinHTTP, release parsing, SHA-256, installer launch
   cli/        wxp developer/diagnostics CLI
   desktop/    wxp-desktop tray app, palette, settings, dialogs and overlay
 installer/

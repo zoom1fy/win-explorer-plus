@@ -11,6 +11,7 @@
 //! presets/      one <uuid>.json per preset
 //! logs/         wxp.log.YYYY-MM-DD
 //! corrupt/      files that failed to parse
+//! updates/      downloaded and verified update installers
 //! ```
 //!
 //! Every write goes through [`atomic::write_atomic`]: a temporary file, an

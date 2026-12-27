@@ -48,6 +48,7 @@
 * `store` и `explorer` зависят только от `core`.
 * `cli`/`desktop` зависят от всех и являются **единственным** местом, где создаются конкретные реализации.
 * `logging` — общий `tracing` init для бинарей (файл + stderr), зависит только от `store` (пути).
+* `update` — адаптер автообновления (GitHub Releases API, WinHTTP, проверка SHA-256, запуск установщика); зависит от `anyhow`, `serde`, `serde_json`, `sha2` и `windows`; `unsafe` изолирован в `http.rs` с `// SAFETY:`.
 * `windows` (крейт) не протекает в `core`: на границе — newtype'ы `WindowHandle`, `TabSlot`.
 
 Cargo workspace:
@@ -68,6 +69,7 @@ win-explorer-plus/
 │  ├─ logging/               # wxp-logging (общий init tracing)
 │  ├─ store/                 # wxp-store
 │  ├─ explorer/              # wxp-explorer
+│  ├─ update/                # wxp-update (автообновление: WinHTTP, релизы, SHA-256)
 │  ├─ cli/                   # wxp-cli     (бинарь `wxp`)
 │  └─ desktop/               # wxp-desktop (бинарь `wxp-desktop`)
 └─ xtask/                    # позже: сборка манифеста, релиз (опционально)
@@ -503,10 +505,11 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, step: Duration, f: F) -> bool
 │  └─ <uuid>.json         # один файл на пресет, имя = id
 ├─ logs\
 │  └─ wxp.log
+├─ updates\               # скачанные и проверенные установщики обновлений
 └─ corrupt\               # битые файлы, перемещаются сюда
 ```
 
-`settings.json` создаётся с дефолтами при первом запуске. `session.json` — последний автоснимок (для восстановления после ребута).
+`settings.json` создаётся с дефолтами при первом запуске. `session.json` — последний автоснимок (для восстановления после ребута). Каталог `updates\` создаётся в `Paths::ensure()`; туда `wxp-update` пишет установщик `WinExplorerPlus-<version>-x64-setup.exe` через `.part` с потоковым SHA-256 и атомарным переименованием только после проверки хеша (лимит 200 МиБ; при ошибке `.part` удаляется).
 
 ### 7.2. Атомарная запись
 
@@ -594,6 +597,8 @@ crates/desktop/src/
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
 ├─ clipboard.rs       // копирование текста в буфер обмена (Win32 clipboard API)
 ├─ status.rs          // потокобезопасная строка статуса + PostMessage(WM_APP_STATUS)
+├─ updater.rs         // фоновый и ручной поток проверки обновлений: wxp-update,
+│                     // WXP_UPDATE_INITIAL_DELAY_MS, 24 ч, WM_APP_UPDATE (Box<UpdateEvent>)
 ├─ messages.rs        // WM_APP_* идентификаторы
 └─ win.rs             // wide(), HWND ↔ isize, focus(), open_path()
 ```
@@ -608,7 +613,8 @@ crates/desktop/src/
   `WM_APP_RESTORE_PROGRESS` (обновить тост прогресса восстановления; `Box<RestoreProgressEvent>`
   в lParam, освобождается в WndProc), `WM_APP_SAVE_PRESET_CANDIDATES` (фоновый сбор окон
   для сохранения пресета завершён; `Box<SavePresetCandidates>` в lParam несёт список окон и
-  `BusyGuard`, освобождается в WndProc).
+  `BusyGuard`, освобождается в WndProc), `WM_APP_UPDATE` (результат проверки/загрузки
+  обновления; `Box<UpdateEvent>` в lParam, освобождается в WndProc).
 * Прогресс восстановления (`restore_progress.rs`): маленькое topmost no-activate окно
   `WxpRestoreProgress` (`WS_POPUP`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`,
   `WM_MOUSEACTIVATE=MA_NOACTIVATE`, `WM_NCCALCSIZE=0`, `WM_NCHITTEST=HTCLIENT`) в правом
@@ -628,6 +634,32 @@ crates/desktop/src/
   дефолтами. Галочка autostart читает/пишет реестр, а не `settings.json`; при
   `start_minimized = false` без флага `--background` приложение открывает окно настроек
   при запуске, а команда автозапуска пишется без `--background`.
+* Автообновление (`updater.rs`, `wxp-update`): при старте (если не `WXP_UPDATE_DISABLE=1`)
+  запускается останавливаемый поток `wxp-update-auto`: ждёт 10 с (`WXP_UPDATE_INITIAL_DELAY_MS`
+  для тестов), проверяет последний GitHub Release (по умолчанию
+  `https://api.github.com/repos/zoom1fy/win-explorer-plus/releases/latest`), скачивает и
+  проверяет `WinExplorerPlus-<version>-x64-setup.exe` по `SHA256SUMS.txt` в `updates/`
+  (`.part`, потоковый SHA-256, лимит 200 МиБ, переиспользование уже скачанного файла с
+  совпавшим хешем), затем шлёт `WM_APP_UPDATE` в окно трея и ждёт 24 ч. Ошибки авто-проверки
+  только логируются; ручная проверка (`Check for updates`, пункт disabled пока идёт
+  проверка/загрузка, флаг `AtomicBool`) показывает уведомление об актуальности или ошибке.
+  Готовый апдейт хранится в `App` (`ReadyUpdate`) и добавляет в меню
+  `Install update vX.Y.Z`; в настройках (`i` → About → Updates) есть кнопка
+  `Check for updates`/`Install update`, а строка версии показывает доступное обновление.
+  После подтверждения (`message_dialog::confirm`) вызывается
+  `wxp_update::launch_installer` с `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`, затем
+  `WM_CLOSE` штатно останавливает потоки (включая `UpdateHandle::stop`/join).
+  `launch_installer` копирует текущий исполняемый файл в `updates/wxp-update-helper-*.exe`
+  и запускает его отсоединённым helper-процессом (`--wxp-update-finish <pid> <exe>`):
+  helper ждёт завершения установщика через `OpenProcess`/`WaitForSingleObject` и
+  перезапускает установленный `wxp-desktop.exe` (в том числе для старых установщиков,
+  не знающих про `/RELAUNCH=1`).
+  WinHTTP-запросы идут через `windows` (`Win32_Networking_WinHttp`) с RAII-закрытием
+  дескрипторов, таймаутами 10/10/10/30 с, редиректами только HTTPS→HTTPS и проверкой
+  статуса 200. Для локальных тестов: `WXP_UPDATE_API_URL` (plain http разрешён только при
+  явном `http://` override или `WXP_UPDATE_ALLOW_HTTP=1`), `WXP_UPDATE_DISABLE=1`,
+  `WXP_UPDATE_INITIAL_DELAY_MS`. CLI-команды `wxp update check [--json]` и
+  `wxp update install [--yes]` используют тот же `wxp-update`.
 * Окно настроек (`settings_window.rs`): безрамочный `WS_POPUP | WS_THICKFRAME`
   с DWM `DWMSBT_TRANSIENTWINDOW`, `DWMWCP_ROUND`, `DwmExtendFrameIntoClientArea` и
   прозрачным Direct2D clear; контент рисуется Direct2D/DirectWrite (Segoe UI Variable
@@ -860,6 +892,7 @@ pub enum EngineEvent {
 * `explorer`: `ExplorerError` хранит `HResult`, операцию, `hwnd`, `tab_index`. В UI отдаём человеческий текст, HRESULT — в лог.
 * `store`: `StoreError { Io, Serde, SchemaTooNew, Corrupt }`.
 * `cli`/`desktop`: `anyhow` только на верхнем уровне.
+* `update`: `anyhow` с контекстом на каждой операции (URL, HTTP-статус, файл, checksum); `unsafe` только в `http.rs` с `// SAFETY:`.
 * Логи: `tracing` + `tracing-subscriber`, JSON-опционально; поля `op`, `hwnd`, `index`, `location`, `ms`.
 * Ротация: файл 5 МиБ; ротация в `.<NNN>`-части, храним последние 7 файлов на префикс.
 * Паника: hook в `wxp-logging` пишет `tracing::error!` (сообщение, место, поток, backtrace при `RUST_BACKTRACE`) синхронно в лог, затем вызывает прежний hook; при `panic = "abort"` процесс завершается без восстановления состояния.
@@ -873,6 +906,7 @@ pub enum EngineEvent {
 | unit (core) | `Location::parse`, инварианты, `plan()`, `reconcile()` | таблицы кейсов, без ОС |
 | unit (store) | атомарная запись, чтение битого файла, миграции | `tempfile` |
 | unit (explorer) | классификация путей, маппинг HRESULT | без Explorer |
+| unit (update) | версии, разбор релиза и выбор ассетов, `SHA256SUMS.txt`, URL, env-overrides | таблицы кейсов, `tempfile`, без сети |
 | integration | capture → restore на временном окне | фича `integration`, `#[ignore]`, всегда закрывает своё окно |
 | smoke | `wxp doctor` на живой системе | ручной/CI на self-hosted |
 

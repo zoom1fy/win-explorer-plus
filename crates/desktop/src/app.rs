@@ -34,7 +34,7 @@ use crate::clipboard;
 use crate::message_dialog;
 use crate::messages::{
     WM_APP_NOTIFY, WM_APP_PALETTE_REFRESH, WM_APP_PROMPT_RESTORE, WM_APP_RESTORE_PROGRESS,
-    WM_APP_SAVE_PRESET_CANDIDATES, WM_APP_STATUS, WM_APP_TRAY,
+    WM_APP_SAVE_PRESET_CANDIDATES, WM_APP_STATUS, WM_APP_TRAY, WM_APP_UPDATE,
 };
 use crate::monitor::{MonitorContext, MonitorHandle};
 use crate::palette::Palette;
@@ -47,6 +47,9 @@ use crate::tab_index::{
 };
 use crate::tab_overlay::{OverlayHoverRegistry, TabOverlayHandle};
 use crate::tray::Tray;
+use crate::updater::{
+    ReadyUpdate, UpdateContext, UpdateEvent, UpdateHandle, UpdateOutcome, spawn_manual_check,
+};
 use crate::win;
 use crate::window_picker::{WindowCandidate, collect_candidates, pick};
 
@@ -56,6 +59,8 @@ const MENU_SAVE_SESSION: usize = 1002;
 const MENU_SAVE_PRESET: usize = 1003;
 const MENU_SETTINGS: usize = 1004;
 const MENU_EXIT: usize = 1005;
+const MENU_CHECK_UPDATES: usize = 1007;
+const MENU_INSTALL_UPDATE: usize = 1008;
 const MENU_PRESET_BASE: usize = 2000;
 const MENU_PRESET_ACTIONS: usize = 3;
 const MENU_PRESET_RESTORE: usize = 0;
@@ -269,6 +274,9 @@ pub struct App {
     overlay_active: Arc<AtomicBool>,
     hotkey_registered: bool,
     safe_mode: bool,
+    ready_update: Option<ReadyUpdate>,
+    update_checking: Arc<AtomicBool>,
+    updater: Option<UpdateHandle>,
 }
 
 impl App {
@@ -313,6 +321,9 @@ impl App {
             overlay_active: Arc::new(AtomicBool::new(false)),
             hotkey_registered: false,
             safe_mode,
+            ready_update: None,
+            update_checking: Arc::new(AtomicBool::new(false)),
+            updater: None,
         })
     }
 
@@ -389,6 +400,18 @@ impl App {
             overlay_active: Arc::clone(&self.overlay_active),
             palette_hwnd,
         }));
+        if wxp_update::updates_disabled() {
+            tracing::info!(
+                "background update checks are disabled via {}",
+                wxp_update::DISABLE_ENV
+            );
+        } else {
+            self.updater = Some(UpdateHandle::start(UpdateContext {
+                hwnd: self.hwnd_raw(),
+                paths: self.paths.clone(),
+                checking: Arc::clone(&self.update_checking),
+            }));
+        }
         if self.safe_mode {
             tracing::warn!("safe mode enabled: tab overlay and hover tooltip are disabled");
             self.overlay_active.store(false, Ordering::SeqCst);
@@ -428,6 +451,9 @@ impl App {
         }
         if let Some(tooltip) = self.alias_tooltip.take() {
             tooltip.stop();
+        }
+        if let Some(updater) = self.updater.take() {
+            updater.stop();
         }
         if let Some(monitor) = self.monitor.take() {
             monitor.stop();
@@ -538,15 +564,29 @@ impl App {
                 }
             }
             append_item(menu, MF_SEPARATOR, 0, "");
+            let update_flags = if self.update_checking.load(Ordering::SeqCst) {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            append_item(menu, update_flags, MENU_CHECK_UPDATES, "Check for updates");
+            if let Some(ready) = &self.ready_update {
+                let label = format!("Install update v{}", ready.version);
+                append_item(menu, MF_STRING, MENU_INSTALL_UPDATE, &label);
+            }
+            append_item(menu, MF_SEPARATOR, 0, "");
             append_item(menu, MF_STRING, MENU_SETTINGS, "Settings…");
             append_item(menu, MF_STRING, MENU_EXIT, "Exit");
             append_item(menu, MF_SEPARATOR, 0, "");
-            append_item(
-                menu,
-                MF_STRING | MF_GRAYED,
-                0,
-                &format!("WinExplorer+ v{}", env!("CARGO_PKG_VERSION")),
-            );
+            let footer = match &self.ready_update {
+                Some(ready) => format!(
+                    "WinExplorer+ v{} — update v{} available",
+                    env!("CARGO_PKG_VERSION"),
+                    ready.version
+                ),
+                None => format!("WinExplorer+ v{}", env!("CARGO_PKG_VERSION")),
+            };
+            append_item(menu, MF_STRING | MF_GRAYED, 0, &footer);
 
             let mut point = POINT::default();
             let _ = GetCursorPos(&mut point);
@@ -570,6 +610,8 @@ impl App {
             MENU_RESTORE_LAST => self.restore_last_session(),
             MENU_SAVE_SESSION => self.start_save_session(),
             MENU_SAVE_PRESET => self.start_save_preset(),
+            MENU_CHECK_UPDATES => self.start_update_check(),
+            MENU_INSTALL_UPDATE => self.install_ready_update(),
             MENU_SETTINGS => self.open_settings(),
             MENU_EXIT => {
                 // SAFETY: posting WM_CLOSE to our own tray window; handled by tray_wnd_proc.
@@ -1491,7 +1533,12 @@ impl App {
 
         let app_ptr: *mut App = self;
         match SettingsWindow::create(self, app_ptr) {
-            Ok(window) => {
+            Ok(mut window) => {
+                window.set_available_update(
+                    self.ready_update
+                        .as_ref()
+                        .map(|ready| ready.version.clone()),
+                );
                 let settings_hwnd = window.hwnd;
                 self.settings_window = Some(window);
                 // SAFETY: the window was just created and is owned by this App.
@@ -1607,6 +1654,7 @@ impl App {
             SettingsAction::OpenDataFolder => self.open_data_folder(),
             SettingsAction::CopyDataPath => self.copy_data_path(),
             SettingsAction::OpenRepository => self.open_repository(),
+            SettingsAction::Update => self.handle_settings_update(),
             SettingsAction::None => {}
         }
     }
@@ -1625,6 +1673,7 @@ impl App {
             SettingsKeyAction::OpenDataFolder => self.open_data_folder(),
             SettingsKeyAction::CopyDataPath => self.copy_data_path(),
             SettingsKeyAction::OpenRepository => self.open_repository(),
+            SettingsKeyAction::Update => self.handle_settings_update(),
             SettingsKeyAction::None => {}
         }
     }
@@ -1743,6 +1792,124 @@ impl App {
             .map(|window| window.hwnd)
             .unwrap_or(self.hwnd);
         message_dialog::error(Some(owner), "WinExplorer+", text);
+    }
+
+    // ----- updates ---------------------------------------------------------
+
+    fn handle_settings_update(&mut self) {
+        if self.ready_update.is_some() {
+            self.install_ready_update();
+        } else {
+            self.start_update_check();
+        }
+    }
+
+    fn start_update_check(&mut self) {
+        if self
+            .update_checking
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            self.tray
+                .notify(APP_TITLE, "An update check is already in progress.", false);
+            return;
+        }
+        if let Err(error) = spawn_manual_check(
+            self.hwnd_raw(),
+            self.paths.clone(),
+            Arc::clone(&self.update_checking),
+        ) {
+            self.update_checking.store(false, Ordering::SeqCst);
+            tracing::warn!(%error, "failed to start update check thread");
+            self.tray.notify(
+                APP_TITLE,
+                &format!("Could not start the update check: {error:#}"),
+                true,
+            );
+        }
+    }
+
+    fn apply_update_event(&mut self, event: UpdateEvent) {
+        self.update_checking.store(false, Ordering::SeqCst);
+        let manual = event.manual;
+        match event.result {
+            Ok(UpdateOutcome::Ready(ready)) => {
+                let version = ready.version.clone();
+                let unchanged = self
+                    .ready_update
+                    .as_ref()
+                    .is_some_and(|current| current == &ready);
+                self.ready_update = Some(ready);
+                if let Some(window) = self.settings_window.as_mut() {
+                    window.set_available_update(Some(version.clone()));
+                }
+                tracing::info!(%version, manual, "update downloaded and verified");
+                if manual || !unchanged {
+                    self.tray.notify(
+                        APP_TITLE,
+                        &format!(
+                            "Update v{version} is ready. Right-click the tray icon and choose \"Install update v{version}\" to install and relaunch."
+                        ),
+                        false,
+                    );
+                }
+                self.refresh_tooltip();
+            }
+            Ok(UpdateOutcome::UpToDate { current }) => {
+                tracing::info!(%current, manual, "update check: up to date");
+                if manual {
+                    self.tray.notify(
+                        APP_TITLE,
+                        &format!("WinExplorer+ v{current} is up to date."),
+                        false,
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, manual, "update check failed");
+                if manual {
+                    self.tray
+                        .notify(APP_TITLE, &format!("Update check failed: {error}"), true);
+                }
+            }
+        }
+    }
+
+    fn install_ready_update(&mut self) {
+        let Some(ready) = self.ready_update.clone() else {
+            return;
+        };
+        let message = format!(
+            "Install WinExplorer+ v{} now?\n\nWinExplorer+ will close, run the installer silently and relaunch when setup finishes.",
+            ready.version
+        );
+        let owner = self
+            .settings_window
+            .as_ref()
+            .map(|window| window.hwnd)
+            .unwrap_or(self.hwnd);
+        if !message_dialog::confirm(
+            Some(owner),
+            "Install update?",
+            &message,
+            "Install",
+            "Cancel",
+        ) {
+            return;
+        }
+        if let Err(error) = wxp_update::launch_installer(&ready.installer) {
+            tracing::warn!(%error, "failed to launch update installer");
+            self.tray.notify(
+                APP_TITLE,
+                &format!("Could not start the update installer: {error:#}"),
+                true,
+            );
+            return;
+        }
+        tracing::info!(version = %ready.version, "update installer launched; closing the tray app");
+        // SAFETY: posting WM_CLOSE to our own tray window; tray_wnd_proc shuts
+        // down background threads and destroys the window.
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 
     // ----- startup restore prompt -----------------------------------------
@@ -1873,6 +2040,12 @@ pub unsafe extern "system" fn tray_wnd_proc(
             // SAFETY: lParam is the pointer produced by `Box::into_raw(SavePresetCandidates::post)`.
             let payload = unsafe { Box::from_raw(lparam.0 as *mut SavePresetCandidates) };
             app.finish_save_preset_gather(*payload);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE => {
+            // SAFETY: lParam is the pointer produced by `Box::into_raw(UpdateEvent::post)`.
+            let event = unsafe { Box::from_raw(lparam.0 as *mut UpdateEvent) };
+            app.apply_update_event(*event);
             LRESULT(0)
         }
         WM_APP_PROMPT_RESTORE => {

@@ -28,6 +28,27 @@ pub enum Command {
         #[command(subcommand)]
         command: PresetCommand,
     },
+    /// Check for and install WinExplorer+ updates.
+    Update {
+        #[command(subcommand)]
+        command: UpdateCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UpdateCommand {
+    /// Check the release API for a newer version.
+    Check {
+        /// Print a machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download, verify and launch the installer for an available update.
+    Install {
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

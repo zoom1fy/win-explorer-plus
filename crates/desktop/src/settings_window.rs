@@ -120,6 +120,11 @@ const REPO_CARD_Y: f32 = 232.0;
 const REPO_CARD_H: f32 = 72.0;
 const REPO_BUTTON_W: f32 = 158.0;
 const REPO_BUTTON_H: f32 = 32.0;
+const UPDATE_SECTION_Y: f32 = 324.0;
+const UPDATE_CARD_Y: f32 = 348.0;
+const UPDATE_CARD_H: f32 = 72.0;
+const UPDATE_BUTTON_W: f32 = 158.0;
+const UPDATE_BUTTON_H: f32 = 32.0;
 const BACK_W: f32 = 142.0;
 
 const GLYPH_CLOSE: char = '\u{E8BB}';
@@ -138,6 +143,7 @@ enum Focus {
     Save,
     Cancel,
     Info,
+    Update,
     Repo,
     Back,
 }
@@ -157,7 +163,7 @@ impl Focus {
             Focus::Cancel,
             Focus::Info,
         ];
-        const ABOUT: [Focus; 3] = [Focus::Info, Focus::Repo, Focus::Back];
+        const ABOUT: [Focus; 4] = [Focus::Info, Focus::Update, Focus::Repo, Focus::Back];
         let order: &[Focus] = if about { &ABOUT } else { &SETTINGS };
         let index = order.iter().position(|item| *item == self).unwrap_or(0);
         let step = if backwards { order.len() - 1 } else { 1 };
@@ -181,6 +187,7 @@ enum Hit {
     Cancel,
     Close,
     Info,
+    Update,
     Repo,
     Back,
 }
@@ -206,6 +213,7 @@ pub(crate) enum SettingsAction {
     OpenDataFolder,
     CopyDataPath,
     OpenRepository,
+    Update,
 }
 
 pub(crate) enum SettingsKeyAction {
@@ -215,6 +223,7 @@ pub(crate) enum SettingsKeyAction {
     OpenDataFolder,
     CopyDataPath,
     OpenRepository,
+    Update,
 }
 
 struct Formats {
@@ -323,6 +332,7 @@ pub struct SettingsWindow {
     tracking_mouse: bool,
     data_path: String,
     show_about: bool,
+    available_update: Option<String>,
 }
 
 impl SettingsWindow {
@@ -446,7 +456,16 @@ impl SettingsWindow {
             tracking_mouse: false,
             data_path,
             show_about: false,
+            available_update: None,
         })
+    }
+
+    /// Updates the "update available" hint shown next to the version in About.
+    pub(crate) fn set_available_update(&mut self, version: Option<String>) {
+        if self.available_update != version {
+            self.available_update = version;
+            self.invalidate();
+        }
     }
 
     pub fn autostart_checked(&self) -> bool {
@@ -1032,10 +1051,24 @@ impl SettingsWindow {
             },
             &brushes.text,
         );
-        set_brush_color(&brushes.text, theme.secondary);
+        let version_line = match &self.available_update {
+            Some(version) => format!(
+                "Version {} — update v{version} available",
+                env!("CARGO_PKG_VERSION")
+            ),
+            None => format!("Version {}", env!("CARGO_PKG_VERSION")),
+        };
+        set_brush_color(
+            &brushes.text,
+            if self.available_update.is_some() {
+                theme.accent
+            } else {
+                theme.secondary
+            },
+        );
         draw_text(
             target,
-            &format!("Version {}", env!("CARGO_PKG_VERSION")),
+            &version_line,
             &formats.card_desc,
             &D2D_RECT_F {
                 left,
@@ -1086,6 +1119,88 @@ impl SettingsWindow {
             "Open on GitHub",
             Hit::Repo,
             Focus::Repo,
+        );
+
+        self.draw_section(
+            target,
+            formats,
+            brushes,
+            theme,
+            "Updates",
+            UPDATE_SECTION_Y * scale,
+        );
+        let update = RectF {
+            x: CARD_X * scale,
+            y: UPDATE_CARD_Y * scale,
+            w: CARD_W * scale,
+            h: UPDATE_CARD_H * scale,
+        };
+        fill_round(target, &brushes.shape, update, card_radius, theme.card, 1.0);
+        stroke_round(
+            target,
+            &brushes.shape,
+            update,
+            card_radius,
+            theme.border,
+            1.0,
+        );
+        let update_button = scaled_rect(update_button_rect(), scale);
+        let (update_title, update_description, update_label) =
+            if let Some(version) = &self.available_update {
+                (
+                    format!("Update v{version} is ready"),
+                    "Downloaded and verified".to_owned(),
+                    "Install update",
+                )
+            } else {
+                (
+                    "Updates".to_owned(),
+                    "Check GitHub Releases for a newer version".to_owned(),
+                    "Check for updates",
+                )
+            };
+        set_brush_color(
+            &brushes.text,
+            if self.available_update.is_some() {
+                theme.accent
+            } else {
+                theme.text
+            },
+        );
+        draw_text(
+            target,
+            &update_title,
+            &formats.card_title,
+            &D2D_RECT_F {
+                left,
+                top: (UPDATE_CARD_Y + 14.0) * scale,
+                right: update_button.x - 12.0 * scale,
+                bottom: (UPDATE_CARD_Y + 36.0) * scale,
+            },
+            &brushes.text,
+        );
+        set_brush_color(&brushes.text, theme.secondary);
+        draw_text(
+            target,
+            &update_description,
+            &formats.card_desc,
+            &D2D_RECT_F {
+                left,
+                top: (UPDATE_CARD_Y + 38.0) * scale,
+                right: update_button.x - 12.0 * scale,
+                bottom: (UPDATE_CARD_Y + 60.0) * scale,
+            },
+            &brushes.text,
+        );
+        self.draw_secondary_button(
+            target,
+            formats,
+            brushes,
+            theme,
+            update_button,
+            update_label,
+            Hit::Update,
+            Focus::Update,
         );
 
         set_brush_color(&brushes.text, theme.hint);
@@ -1495,6 +1610,11 @@ impl SettingsWindow {
                 self.invalidate();
                 SettingsAction::OpenRepository
             }
+            Some(Hit::Update) => {
+                self.focus = Focus::Update;
+                self.invalidate();
+                SettingsAction::Update
+            }
             Some(Hit::Back) => {
                 self.set_about(false);
                 SettingsAction::None
@@ -1590,6 +1710,7 @@ impl SettingsWindow {
         if vk == u32::from(VK_RETURN.0) {
             if self.show_about {
                 return match self.focus {
+                    Focus::Update => SettingsKeyAction::Update,
                     Focus::Repo => SettingsKeyAction::OpenRepository,
                     _ => {
                         self.set_about(false);
@@ -1623,6 +1744,7 @@ impl SettingsWindow {
         if vk == u32::from(VK_SPACE.0) {
             match self.focus {
                 Focus::Info => self.toggle_about(),
+                Focus::Update => return SettingsKeyAction::Update,
                 Focus::Repo => return SettingsKeyAction::OpenRepository,
                 Focus::Back => self.set_about(false),
                 Focus::Autostart => {
@@ -1735,6 +1857,15 @@ fn repo_button_rect() -> RectF {
     }
 }
 
+fn update_button_rect() -> RectF {
+    RectF {
+        x: CARD_X + CARD_W - 16.0 - UPDATE_BUTTON_W,
+        y: UPDATE_CARD_Y + (UPDATE_CARD_H - UPDATE_BUTTON_H) / 2.0,
+        w: UPDATE_BUTTON_W,
+        h: UPDATE_BUTTON_H,
+    }
+}
+
 fn back_rect() -> RectF {
     RectF {
         x: WIDTH - 24.0 - BACK_W,
@@ -1810,6 +1941,9 @@ fn hit_test(x: i32, y: i32, scale: f32, about: bool) -> Option<Hit> {
         return Some(Hit::Close);
     }
     if about {
+        if update_button_rect().contains(px, py) {
+            return Some(Hit::Update);
+        }
         if repo_button_rect().contains(px, py) {
             return Some(Hit::Repo);
         }
@@ -2381,9 +2515,10 @@ mod tests {
     }
 
     #[test]
-    fn about_focus_cycles_between_info_repository_and_back() {
+    fn about_focus_cycles_between_info_update_repository_and_back() {
         let focus = Focus::Info;
-        assert_eq!(focus.next(false, true), Focus::Repo);
+        assert_eq!(focus.next(false, true), Focus::Update);
+        assert_eq!(Focus::Update.next(false, true), Focus::Repo);
         assert_eq!(Focus::Repo.next(false, true), Focus::Back);
         assert_eq!(Focus::Back.next(false, true), Focus::Info);
         assert_eq!(Focus::Info.next(true, true), Focus::Back);
@@ -2461,6 +2596,14 @@ mod tests {
             assert_eq!(at(464.0, 34.0), Some(Hit::Info));
             assert_eq!(at(504.0, 34.0), Some(Hit::Close));
             assert_eq!(at(400.0, 265.0), Some(Hit::Repo));
+            let update_button = update_button_rect();
+            assert_eq!(
+                at(
+                    update_button.x + update_button.w / 2.0,
+                    update_button.y + update_button.h / 2.0
+                ),
+                Some(Hit::Update)
+            );
             assert_eq!(at(420.0, 642.0), Some(Hit::Back));
             assert_eq!(at(340.0, 642.0), None);
             assert_eq!(at(168.0, 581.0), None);
@@ -2481,7 +2624,7 @@ mod tests {
 
     #[test]
     fn creates_hit_tests_and_destroys_the_settings_window() {
-        let window = SettingsWindow::create_with(
+        let mut window = SettingsWindow::create_with(
             true,
             true,
             true,
@@ -2497,6 +2640,16 @@ mod tests {
         assert_eq!(window.autosave_interval_ms(), 30_000);
         assert_eq!(window.history_limit(), 5);
         let hwnd = window.hwnd;
+
+        window.set_available_update(Some("9.9.9".to_owned()));
+        window.set_about(true);
+        let update_button = update_button_rect();
+        let click_x = ((update_button.x + update_button.w / 2.0) * window.scale).round() as i32;
+        let click_y = ((update_button.y + update_button.h / 2.0) * window.scale).round() as i32;
+        assert!(matches!(
+            window.click(click_x, click_y),
+            SettingsAction::Update
+        ));
         assert!(unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool());
 
         let mut rect = RECT::default();
