@@ -391,7 +391,7 @@ Live-проверка (debug, временный `WXP_DATA_DIR`, scratch-окн�
 
 ## Кастомные подтверждения и алерты — 2026-12-17
 
-`MessageBoxW` в приложении заменён на `message_dialog.rs` (`WxpMessageDialog`) в
+`MessageBoxW` в приложении заменён на `message_dialog/` (`WxpMessageDialog`) в
 стиле окна настроек: Direct2D/DirectWrite, DWM `DWMSBT_TRANSIENTWINDOW`/скругление,
 тёмная/светлая тема, акцент/опасность (красный для destructive/error), бейдж
 `?`/`!`, заголовок, переносимый по словам текст (высота по метрикам

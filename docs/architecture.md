@@ -213,7 +213,7 @@ pub struct Environment { pub monitors: Vec<MonitorInfo> }
 остаётся в формате `Vec<WindowSnapshot>` ради совместимости со старыми многооконными
 пресетами. `PresetService::save_window` сохраняет явно выбранный `WindowHandle`
 (проверяя, что окно ещё существует и содержит вкладки). Десктоп при нескольких окнах
-показывает модальный picker (`window_picker.rs`) с окнами в Z-order (верхнее первым),
+показывает модальный picker (`window_picker/`) с окнами в Z-order (верхнее первым),
 активной вкладкой/локацией и числом вкладок; при одном окне сохраняет его сразу.
 Сессия по-прежнему хранит все окна. Вкладки не имеют стабильных id. При изменении состава нужно сохранять алиасы:
 
@@ -585,25 +585,22 @@ crates/desktop/src/
 │                     // (restore/save/preset), настройки, startup-prompt, палитра, tray_wnd_proc
 ├─ monitor.rs         // поток автоснимка: poll → AutosaveTracker → session.json, статус трея,
 │                     // обновление кэша вкладок для открытой палитры
-├─ palette.rs         // окно палитры: Win32 + Direct2D/DirectWrite, DWM backdrop,
-│                     // рендер, ввод, раскладка, темы, inline-редактор алиаса (F2)
+├─ palette/           // окно палитры: mod (Win32/жизненный цикл), layout, hit_test,
+│                     // state (ввод/редактор алиаса), render (Direct2D/DirectWrite)
 ├─ alias_tooltip.rs   // отдельный поток + no-activate popup: hover-тултип алиаса
 ├─ tab_index.rs       // общий кэш вкладок, live-алиасы/цвета (LCS reconcile), фильтрация,
 │                     // команды `>`
-├─ tab_overlay.rs     // отдельный поток + owned no-activate Direct2D-оверлей полосы вкладок
+├─ tab_overlay/       // оверлей полосы вкладок: mod (wiring), window/host (Win32/хуки/
+│                     // цикл), layout+hittest, state, render, app/actions, alias_editor
 ├─ folder_icon.rs     // нативная иконка папки Windows (`SIID_FOLDER`) → premultiplied BGRA
 ├─ app_icon.rs        // логотип из встроенного ресурса: HICON для трея/окон, BGRA для Direct2D
 ├─ tab_colors.rs      // RGB-палитра 8 цветов вкладок и дефолтный цвет папки
 ├─ tray.rs            // Shell_NotifyIconW: иконка, tooltip, balloon-уведомления
-├─ settings_window.rs // кастомное Direct2D/DirectWrite-окно настроек: карточки-переключатели,
-│                     // Data folder (Open folder / Copy path), Save/Cancel, темы, DWM backdrop,
-│                     // клавиатура
-├─ restore_progress.rs // no-activate тост прогресса восстановления (Direct2D/DirectWrite,
-│                      // прогресс-бар, автоскрытие по таймеру, WM_APP_RESTORE_PROGRESS)
-├─ message_dialog.rs  // кастомные модальные подтверждения/алерты (Direct2D/DirectWrite,
-│                     // destructive/error варианты, wrap-текст, клавиатура, fallback MessageBox)
-├─ window_picker.rs   // модальный выбор окна Explorer для сохранения пресета (Direct2D/DirectWrite,
-│                     // список в Z-order, вкладки/локация/свёрнутость, клавиатура/мышь/колесо, темы)
+├─ settings_window/   // окно настроек: mod, layout, hit_test, state, render, paint — Direct2D/DirectWrite
+├─ restore_progress/  // тост прогресса восстановления: mod, layout, state, render
+├─ message_dialog/    // подтверждения/алерты: mod, layout, hit_test, state, render
+├─ window_picker/     // выбор окна для пресета: mod, layout, hit_test, state, render
+├─ overlay_menu_view/ // popup контекстного меню: mod, state, render (раскладка — overlay_menu.rs)
 ├─ location_text.rs   // человекочитаемая локация вкладки для вторичных строк UI (без raw CLSID)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
 ├─ clipboard.rs       // копирование текста в буфер обмена (Win32 clipboard API)
@@ -626,7 +623,7 @@ crates/desktop/src/
   для сохранения пресета завершён; `Box<SavePresetCandidates>` в lParam несёт список окон и
   `BusyGuard`, освобождается в WndProc), `WM_APP_UPDATE` (результат проверки/загрузки
   обновления; `Box<UpdateEvent>` в lParam, освобождается в WndProc).
-* Прогресс восстановления (`restore_progress.rs`): маленькое topmost no-activate окно
+* Прогресс восстановления (`restore_progress/`): маленькое topmost no-activate окно
   `WxpRestoreProgress` (`WS_POPUP`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`,
   `WM_MOUSEACTIVATE=MA_NOACTIVATE`, `WM_NCCALCSIZE=0`, `WM_NCHITTEST=HTCLIENT`) в правом
   нижнем углу рабочей области primary-монитора (`SPI_GETWORKAREA`, отступ 24 DIP, clamp)
@@ -671,7 +668,7 @@ crates/desktop/src/
   явном `http://` override или `WXP_UPDATE_ALLOW_HTTP=1`), `WXP_UPDATE_DISABLE=1`,
   `WXP_UPDATE_INITIAL_DELAY_MS`. CLI-команды `wxp update check [--json]` и
   `wxp update install [--yes]` используют тот же `wxp-update`.
-* Окно настроек (`settings_window.rs`): безрамочный `WS_POPUP | WS_THICKFRAME`
+* Окно настроек (`settings_window/`): безрамочный `WS_POPUP | WS_THICKFRAME`
   с DWM `DWMSBT_TRANSIENTWINDOW`, `DWMWCP_ROUND`, `DwmExtendFrameIntoClientArea` и
   прозрачным Direct2D clear; контент рисуется Direct2D/DirectWrite (Segoe UI Variable
   с fallback) — карточки-переключатели autostart, start minimized, restore prompt и autosave,
@@ -683,7 +680,7 @@ crates/desktop/src/
   окно (`WM_NCHITTEST=HTCAPTION`), `Tab`/`Shift+Tab`/`Space`/`Enter`/`Esc`
   обрабатываются в `settings_wnd_proc` (поэтому `IsDialogMessageW` в главном цикле
   больше не нужен).
-* Сохранение пресета (`window_picker.rs`, `app.rs`): `Save current window as preset`
+* Сохранение пресета (`window_picker/`, `app.rs`): `Save current window as preset`
   (палитра `>` и меню трея) запускает фоновый сбор окон через `collect_candidates`
   (`Explorer::windows()` в Z-order, только окна с вкладками, активная вкладка/локация через
   `location_text::display_location`, число вкладок, пометка Minimized). При 0 окнах —
@@ -698,7 +695,7 @@ crates/desktop/src/
   `PresetService::save_window` с автоименем `Preset YYYY-MM-DD HH-MM-SS` и суффиксом
   `(2)..(10)` при совпадении имени; если окно исчезло до сохранения, приходит понятное
   уведомление об ошибке. `BusyGuard` удерживается на время выбора и сохранения.
-* Подтверждения и алерты (`message_dialog.rs`): `MessageBoxW` заменён на `WxpMessageDialog`
+* Подтверждения и алерты (`message_dialog/`): `MessageBoxW` заменён на `WxpMessageDialog`
   с тем же DWM backdrop/темой и Direct2D/DirectWrite-вёрсткой. Виды: `Confirm`
   (акцентный `?`, например восстановление сессии после ребута), `Destructive`
   (красные `!`/кнопка, удаление пресета), `Error` (красный `!`, OK; ошибки
@@ -707,7 +704,7 @@ crates/desktop/src/
   владельца на время показа, затем возвращает фокус; поддерживаются мышь,
   `Tab`/`Space`/`Enter`/`Esc`, X и перетаскивание за заголовок. При отказе создать
   кастомное окно используется нативный `MessageBoxW` как fallback.
-* Палитра (`palette.rs`, `tab_index.rs`): скрытое `WS_POPUP`-окно
+* Палитра (`palette/`, `tab_index.rs`): скрытое `WS_POPUP`-окно
   (`WxpPaletteWindow`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `WM_NCCALCSIZE` без рамки,
   `WM_NCHITTEST=HTCLIENT`); по `Ctrl+Shift+E` (`RegisterHotKey` на окне трея) или
   пункту меню показывается в верхней части монитора с курсором. Отрисовка —
@@ -749,7 +746,7 @@ crates/desktop/src/
   вкладки и скрытии палитры. Периодический refresh палитры (`Palette::set_tabs`)
   обновляет только вкладки из кэша и не перечитывает `session.json`/`presets/*.json`
   с диска; если вкладки не изменились, фильтрация и перерисовка не запускаются.
-* **Оверлей-полоса вкладок** (`tab_overlay.rs`, `tab_colors.rs`): отдельный поток
+* **Оверлей-полоса вкладок** (`tab_overlay/`, `tab_colors.rs`): отдельный поток
   `wxp-tab-overlay` создаёт на каждое видимое окно Explorer borderless popup
   `WxpTabOverlay` (`WS_POPUP | WS_THICKFRAME`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`,
   `WM_NCHITTEST=HTCLIENT`, `WM_MOUSEACTIVATE=MA_NOACTIVATE`), назначает владельцем
@@ -823,7 +820,7 @@ crates/desktop/src/
   `PostMessageW(окну, WM_NCLBUTTONDOWN, HTCAPTION)`, двойной клик по пустой
   полосе (`CS_DBLCLKS`) → `SC_MAXIMIZE`/`SC_RESTORE`. Правый клик (`WM_RBUTTONUP`/
   `WM_CONTEXTMENU`) открывает собственное Win11-меню на Direct2D/DirectWrite
-  (`overlay_menu.rs` — чистые пункты/раскладка/позиционирование, `overlay_menu_view.rs`
+  (`overlay_menu.rs` — чистые пункты/раскладка/позиционирование, `overlay_menu_view/`
   — popup-окно): `WS_POPUP` c `WS_EX_TOOLWINDOW|WS_EX_TOPMOST`, DWM
   `DWMWCP_ROUND`/`DWMSBT_TRANSIENTWINDOW`/`DwmExtendFrameIntoClientArea`, тёмная/
   светлая тема и акцент `DwmGetColorizationColor` как у палитры, Segoe UI Variable
