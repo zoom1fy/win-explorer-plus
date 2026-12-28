@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::session::{MAX_ALIAS_CHARS, validate_label};
@@ -141,6 +143,112 @@ impl TabLabels {
         }
         labels
     }
+}
+
+/// One live tab slot together with its current label.
+///
+/// Used by [`reconcile_live_labels`] to transfer labels from the previous cache
+/// snapshot to a freshly observed one. `label` may be empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabeledTab {
+    pub window: WindowHandle,
+    pub index: u32,
+    pub location: Location,
+    pub label: TabLabel,
+}
+
+/// Reconciles labels between two refreshes of the live tab cache.
+///
+/// For every window present in both `old` and `fresh`, labels are transferred
+/// by LCS on locations; when the strip keeps its size, a tab that navigated in
+/// place keeps the label of its slot. Then persisted `pending` records are
+/// attached to matching unlabeled tabs of observed windows; records for absent
+/// windows stay in `pending`.
+pub fn reconcile_live_labels(
+    old: &[LabeledTab],
+    fresh: &mut [LabeledTab],
+    pending: &mut Vec<TabAliasRecord>,
+) {
+    let mut windows: Vec<WindowHandle> = Vec::new();
+    for entry in fresh.iter() {
+        if !windows.contains(&entry.window) {
+            windows.push(entry.window);
+        }
+    }
+
+    for window in &windows {
+        let mut old_entries: Vec<&LabeledTab> =
+            old.iter().filter(|entry| entry.window == *window).collect();
+        old_entries.sort_by_key(|entry| entry.index);
+        let mut new_positions: Vec<usize> = fresh
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.window == *window)
+            .map(|(position, _)| position)
+            .collect();
+        new_positions.sort_by_key(|position| fresh[*position].index);
+        if old_entries.is_empty() || new_positions.is_empty() {
+            continue;
+        }
+
+        let old_locations: Vec<Location> = old_entries
+            .iter()
+            .map(|entry| entry.location.clone())
+            .collect();
+        let new_locations: Vec<Location> = new_positions
+            .iter()
+            .map(|position| fresh[*position].location.clone())
+            .collect();
+        let mapping = reconcile_locations(&old_locations, &new_locations);
+        let mapped_old: HashSet<usize> = mapping.iter().flatten().copied().collect();
+        for (slot, (position, old_match)) in new_positions.iter().zip(mapping).enumerate() {
+            let source = if let Some(old_index) = old_match {
+                Some(old_entries[old_index])
+            } else if old_entries.len() == new_positions.len()
+                && old_entries.len() > slot
+                && !mapped_old.contains(&slot)
+            {
+                // Same-size strip and the slot was not matched to another
+                // position: the tab kept its position but navigated, so its
+                // label stays on the slot.
+                Some(old_entries[slot])
+            } else {
+                None
+            };
+            if let Some(source) = source {
+                fresh[*position].label = source.label.clone();
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return;
+    }
+    let observed: HashSet<WindowHandle> = fresh.iter().map(|entry| entry.window).collect();
+    let mut remaining = Vec::new();
+    for record in pending.drain(..) {
+        if !observed.contains(&record.window) {
+            remaining.push(record);
+            continue;
+        }
+        let exact = fresh.iter().position(|entry| {
+            entry.label.is_empty()
+                && entry.window == record.window
+                && entry.index == record.index
+                && entry.location.same_target(&record.location)
+        });
+        let position = exact.or_else(|| {
+            fresh.iter().position(|entry| {
+                entry.label.is_empty()
+                    && entry.window == record.window
+                    && entry.location.same_target(&record.location)
+            })
+        });
+        if let Some(position) = position {
+            fresh[position].label = record.label();
+        }
+    }
+    *pending = remaining;
 }
 
 /// Persisted label (alias and/or color) of one live Explorer tab, keyed by its
@@ -293,197 +401,4 @@ fn default_alias_schema() -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn location(raw: &str) -> Location {
-        Location::parse(raw).expect("location")
-    }
-
-    fn tab(raw: &str, alias: Option<&str>) -> TabSnapshot {
-        let mut tab = TabSnapshot::new(location(raw), "title");
-        if let Some(alias) = alias {
-            tab.set_alias(Some(alias)).expect("alias");
-        }
-        tab
-    }
-
-    #[test]
-    fn color_names_parse_and_format() {
-        for color in TabColor::ALL {
-            assert_eq!(TabColor::parse(color.as_str()), Some(color));
-            assert_eq!(TabColor::parse(&color.as_str().to_uppercase()), Some(color));
-        }
-        assert_eq!(TabColor::parse("nope"), None);
-        assert_eq!(
-            serde_json::from_str::<TabColor>("\"teal\"").expect("deserialize"),
-            TabColor::Teal
-        );
-    }
-
-    #[test]
-    fn labels_match_slot_and_location_case_insensitively() {
-        let window = WindowHandle::new(0x10).expect("handle");
-        let slot = TabSlot { window, index: 1 };
-        let mut labels = TabLabels::default();
-        labels.insert(
-            slot,
-            location(r"C:\Work"),
-            TabLabel::new(Some(" Job "), Some(TabColor::Teal)).expect("label"),
-        );
-        assert_eq!(
-            labels
-                .get(slot, &location(r"c:\work"))
-                .expect("label")
-                .alias
-                .as_deref(),
-            Some("Job")
-        );
-        assert!(
-            labels
-                .get(TabSlot { window, index: 0 }, &location(r"C:\Work"),)
-                .is_none()
-        );
-        assert!(labels.get(slot, &location(r"C:\Other")).is_none());
-
-        let record =
-            TabAliasRecord::new(window, 1, location(r"C:\Work"), None, Some(TabColor::Blue))
-                .expect("record");
-        let from_records = TabLabels::from_records(&[record]);
-        assert_eq!(
-            from_records
-                .get(slot, &location(r"C:\Work"))
-                .expect("label")
-                .color,
-            Some(TabColor::Blue)
-        );
-    }
-
-    #[test]
-    fn validates_aliases_and_snapshot() {
-        assert_eq!(validate_alias("  Work  ").expect("alias"), "Work");
-        assert!(validate_alias("   ").is_err());
-        assert!(validate_alias("line\nbreak").is_err());
-        assert!(validate_alias(&"x".repeat(MAX_ALIAS_CHARS)).is_ok());
-        assert!(validate_alias(&"x".repeat(MAX_ALIAS_CHARS + 1)).is_err());
-        assert!(validate_alias(&"я".repeat(MAX_ALIAS_CHARS + 1)).is_err());
-
-        let handle = WindowHandle::new(0x10).expect("handle");
-        let record = TabAliasRecord::new(
-            handle,
-            1,
-            location(r"C:\Windows"),
-            Some("System"),
-            Some(TabColor::Blue),
-        )
-        .expect("record");
-        let color_only = TabAliasRecord::new(
-            handle,
-            2,
-            location(r"C:\Users"),
-            None,
-            Some(TabColor::Green),
-        )
-        .expect("color-only record");
-        let snapshot = AliasSnapshot::new(vec![record, color_only]).expect("snapshot");
-        let json = serde_json::to_string_pretty(&snapshot).expect("serialize");
-        let back: AliasSnapshot = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(snapshot, back);
-        assert!(TabAliasRecord::new(handle, 3, location(r"C:\"), None, None).is_err());
-    }
-
-    #[test]
-    fn loads_schema_v1_alias_records() {
-        let json = r#"{
-            "schema": 1,
-            "aliases": [{
-                "window": 4096,
-                "index": 0,
-                "location": { "kind": "path", "value": "C:\\Windows" },
-                "alias": "System"
-            }]
-        }"#;
-        let snapshot: AliasSnapshot = serde_json::from_str(json).expect("v1 snapshot");
-        snapshot.validate().expect("v1 stays valid");
-        assert_eq!(snapshot.aliases[0].alias.as_deref(), Some("System"));
-        assert_eq!(snapshot.aliases[0].color, None);
-    }
-
-    #[test]
-    fn cycles_tab_colors_and_wraps_to_none() {
-        let mut current = None;
-        let mut seen = Vec::new();
-        for _ in 0..TabColor::ALL.len() {
-            current = TabColor::after(current);
-            seen.push(current.expect("color"));
-        }
-        assert_eq!(seen, TabColor::ALL);
-        assert_eq!(TabColor::after(current), None);
-    }
-
-    #[test]
-    fn rejects_newer_alias_schema() {
-        let snapshot = AliasSnapshot {
-            schema: ALIAS_SCHEMA_VERSION + 1,
-            aliases: Vec::new(),
-        };
-        assert!(matches!(
-            snapshot.validate(),
-            Err(DomainError::SchemaTooNew { .. })
-        ));
-    }
-
-    #[test]
-    fn reconcile_keeps_aliases_when_tabs_are_inserted_and_removed() {
-        let old = vec![
-            tab(r"C:\Windows", Some("System")),
-            tab(r"C:\Users", None),
-            tab(r"D:\Projects", Some("Code")),
-        ];
-        let new = vec![
-            tab(r"C:\Windows", None),
-            tab(r"D:\Projects", None),
-            tab(r"E:\Music", None),
-        ];
-
-        let mapping = reconcile(&old, &new);
-        assert_eq!(mapping, vec![Some(0), Some(2), None]);
-        assert_eq!(
-            mapping[0].and_then(|index| old[index].alias.as_deref()),
-            Some("System")
-        );
-        assert_eq!(
-            mapping[1].and_then(|index| old[index].alias.as_deref()),
-            Some("Code")
-        );
-
-        let inserted = reconcile(
-            &old,
-            &[old[0].clone(), tab(r"E:\Music", None), old[2].clone()],
-        );
-        assert_eq!(inserted, vec![Some(0), None, Some(2)]);
-    }
-
-    #[test]
-    fn reconcile_maps_duplicate_locations_one_to_one_in_order() {
-        let old = vec![location(r"C:\A"), location(r"C:\B")];
-        let new = vec![location(r"C:\A"), location(r"C:\B"), location(r"C:\B")];
-
-        let mapping = reconcile_locations(&old, &new);
-        assert_eq!(mapping, vec![Some(0), Some(1), None]);
-    }
-
-    #[test]
-    fn reconcile_is_case_insensitive_for_paths_and_handles_empty_lists() {
-        let old = vec![tab(r"C:\Windows", Some("System"))];
-        let new = vec![tab(r"c:\windows", None)];
-        assert_eq!(reconcile(&old, &new), vec![Some(0)]);
-        assert!(reconcile_locations(&[], &[]).is_empty());
-        let old_locations = vec![location(r"C:\Windows")];
-        let new_locations = vec![location(r"C:\Other")];
-        assert_eq!(
-            reconcile_locations(&old_locations, &new_locations),
-            vec![None]
-        );
-    }
-}
+mod tests;

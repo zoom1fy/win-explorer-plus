@@ -7,9 +7,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::domain::{
-    Environment, Location, ObservedTab, PixelRect, Placement, Preset, PresetMeta, SessionSnapshot,
-    TabSlot, WindowHandle, WindowInfo,
+    AliasSnapshot, Environment, Location, ObservedTab, PixelRect, Placement, Preset, PresetMeta,
+    SessionSnapshot, TabSlot, WindowHandle, WindowInfo,
 };
+use crate::settings::Settings;
 
 /// Access to Windows 11 File Explorer windows and tabs.
 pub trait Explorer {
@@ -58,6 +59,21 @@ pub trait SessionStore {
     fn load(&self) -> Result<Option<SessionSnapshot>, StoreError>;
     fn save(&self, session: &SessionSnapshot) -> Result<(), StoreError>;
     fn clear(&self) -> Result<(), StoreError>;
+}
+
+/// Persisted live tab labels (`aliases.json`).
+///
+/// `save` validates the snapshot and returns a store error when it is invalid
+/// or cannot be written.
+pub trait AliasStore {
+    fn load(&self) -> Result<Option<AliasSnapshot>, StoreError>;
+    fn save(&self, snapshot: &AliasSnapshot) -> Result<(), StoreError>;
+}
+
+/// Application settings (`settings.json`).
+pub trait SettingsStore {
+    fn load(&self) -> Result<Settings, StoreError>;
+    fn save(&self, settings: &Settings) -> Result<Settings, StoreError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

@@ -51,7 +51,7 @@ use crate::app_icon;
 use crate::autostart;
 use crate::palette::system_uses_dark_theme;
 use crate::win;
-use wxp_store::{MAX_SNAPSHOT_LIMIT, MIN_SNAPSHOT_LIMIT, normalize_autosave_interval_ms};
+use wxp_core::{MAX_SNAPSHOT_LIMIT, MIN_SNAPSHOT_LIMIT, normalize_autosave_interval_ms};
 
 use self::hit_test::Focus;
 use self::layout::{HEIGHT, WIDTH};

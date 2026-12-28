@@ -24,10 +24,11 @@ use windows::core::PCWSTR;
 use wxp_core::{
     Explorer, ExplorerError, PresetError, PresetMeta, PresetService, PresetStore, RestorePolicy,
     RestoreReport, RestoreSink, RestoreWarning, SessionService, SessionSnapshot, SessionSource,
-    SessionStore, TabColor, TabSlot, WindowHandle, WindowSnapshot, restore_windows, validate_alias,
+    SessionStore, Settings, TabColor, TabSlot, WindowHandle, WindowSnapshot, restore_windows,
+    validate_alias,
 };
 use wxp_explorer::ExplorerClient;
-use wxp_store::{FileAliasStore, FilePresetStore, FileSessionStore, Paths, Settings};
+use wxp_store::{FileAliasStore, FilePresetStore, FileSessionStore, Paths};
 
 use crate::alias_tooltip::AliasTooltipHandle;
 use crate::autostart;

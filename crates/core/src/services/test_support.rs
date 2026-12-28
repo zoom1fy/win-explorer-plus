@@ -4,10 +4,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::domain::{
-    Environment, Location, MonitorId, MonitorInfo, ObservedTab, PixelRect, Placement, Preset,
-    PresetMeta, SessionSnapshot, TabSlot, WindowHandle, WindowInfo,
+    AliasSnapshot, Environment, Location, MonitorId, MonitorInfo, ObservedTab, PixelRect,
+    Placement, Preset, PresetMeta, SessionSnapshot, TabAliasRecord, TabSlot, WindowHandle,
+    WindowInfo,
 };
-use crate::ports::{Explorer, ExplorerError, PresetStore, SessionStore, StoreError};
+use crate::ports::{AliasStore, Explorer, ExplorerError, PresetStore, SessionStore, StoreError};
 use uuid::Uuid;
 
 use super::restore::{RestoreReport, RestoreSink, RestoreWarning};
@@ -305,6 +306,37 @@ impl SessionStore for MemoryStore {
 
     fn clear(&self) -> Result<(), StoreError> {
         *self.saved.borrow_mut() = None;
+        Ok(())
+    }
+}
+
+/// In-memory `AliasStore` that validates snapshots on save.
+#[derive(Default)]
+pub(crate) struct MemoryAliasStore {
+    saved: RefCell<Option<AliasSnapshot>>,
+}
+
+impl MemoryAliasStore {
+    pub(crate) fn records(&self) -> Vec<TabAliasRecord> {
+        self.saved
+            .borrow()
+            .as_ref()
+            .map(|snapshot| snapshot.aliases.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl AliasStore for MemoryAliasStore {
+    fn load(&self) -> Result<Option<AliasSnapshot>, StoreError> {
+        Ok(self.saved.borrow().clone())
+    }
+
+    fn save(&self, snapshot: &AliasSnapshot) -> Result<(), StoreError> {
+        snapshot.validate().map_err(|error| StoreError::Corrupt {
+            path: "memory".to_owned(),
+            message: error.to_string(),
+        })?;
+        *self.saved.borrow_mut() = Some(snapshot.clone());
         Ok(())
     }
 }

@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowRect, HTCAPTION, HTCLIENT};
-use wxp_store::{
+use wxp_core::{
     AUTOSAVE_INTERVAL_OPTIONS_MS, MAX_SNAPSHOT_LIMIT, MIN_SNAPSHOT_LIMIT,
     normalize_autosave_interval_ms,
 };

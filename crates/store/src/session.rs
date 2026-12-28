@@ -5,15 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use wxp_core::{
-    DomainError, SCHEMA_VERSION, SessionSnapshot, SessionStore, StoreError, UnixSeconds,
+    DomainError, SCHEMA_VERSION, SESSION_HISTORY_LIMIT, SessionSnapshot, SessionStore, StoreError,
+    UnixSeconds,
 };
 
 use crate::Paths;
 use crate::atomic::{read_optional, remove_file_and_backup};
 use crate::json::{read_json, write_json};
-
-/// Default number of recent snapshots kept in `<data dir>/sessions`.
-pub const SESSION_HISTORY_LIMIT: usize = 5;
 
 static HISTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
