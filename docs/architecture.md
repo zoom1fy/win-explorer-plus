@@ -9,7 +9,7 @@
 
 1. **Ядро не знает про Windows.** Домен, сценарии и правила живут в `wxp-core` и тестируются без ОС.
 2. **Одна причина для изменения на модуль.** COM, UIA, Win32, файлы, UI — разные адаптеры, а не «utils».
-3. **Порты — только на реальных границах.** Три порта: `Explorer`, `PresetStore`, `SessionStore`. Никаких абстракций «на будущее».
+3. **Порты — только на реальных границах.** `Explorer`, `PresetStore`, `SessionStore`, `AliasStore`, `SettingsStore` — все соответствуют реально сохраняемым сущностям. Никаких абстракций «на будущее».
 4. **Планирование отдельно от исполнения.** Восстановление = чистая функция `plan()` + исполнитель. Планировщик тестируется таблицами, без Explorer.
 5. **Никаких гонок за состояние.** Один владелец UIA (MTA-поток), один писатель файлов (мьютекс), один экземпляр приложения.
 6. **Отказ одной вкладки не роняет восстановление.** Ошибки собираются в отчёт, а не всплывают наверх.
@@ -270,9 +270,28 @@ pub trait SessionStore {
     fn save(&self, session: &SessionSnapshot) -> Result<(), StoreError>;
     fn clear(&self) -> Result<(), StoreError>;
 }
+
+pub trait AliasStore {
+    fn load(&self) -> Result<Option<AliasSnapshot>, StoreError>;
+    fn save(&self, snapshot: &AliasSnapshot) -> Result<(), StoreError>;
+}
+
+pub trait SettingsStore {
+    fn load(&self) -> Result<Settings, StoreError>;
+    fn save(&self, settings: &Settings) -> Result<Settings, StoreError>;
+}
 ```
 
-Осознанно **нет** портов `Clock`, `IdGenerator`, `Logger`, `Config`. Время — `SystemTime::now()`, id — `Uuid::new_v4()`, логи — `tracing`, конфиг — структура в `core`. Это не мешает тестам, потому что планировщик времени не требует.
+Пять портов покрывают все сохраняемые сущности (`session`, `presets`, `aliases`, `settings`) и
+Explorer; `FileAliasStore`/`FileSettingsStore` реализуют порты в `wxp-store`, а UI и CLI
+работают через них и core-сервисы. Модель `Settings` (схема, константы, `sanitized()`)
+живёт в `wxp-core::settings`, файловый ввод-вывод — в `wxp-store`. Это даёт единый
+контракт для будущих export/import и настроек (язык, правила алиасов) без зависимости
+`core` от файловой системы.
+
+Осознанно **нет** портов `Clock`, `IdGenerator`, `Logger`. Время — `SystemTime::now()`,
+id — `Uuid::new_v4()`, логи — `tracing`. Это не мешает тестам, потому что планировщик
+времени не требует.
 
 ---
 
@@ -322,6 +341,15 @@ impl PresetService<'_> {
 
 Оба сервиса восстанавливают окна через **одну** функцию
 `restore_windows(explorer, &[WindowSnapshot], policy, sink)` — логика восстановления не дублируется.
+Планировщик и исполнитель разнесены по модулям `services/restore/plan.rs` и
+`services/restore/execute.rs`.
+
+Метки вкладок (алиасы и цвета) обслуживает `LabelService` (`services/labels.rs`) поверх
+порта `AliasStore`: загрузка `TabLabels`, сохранение записей и перенос меток при restore
+выполняются одинаково для CLI и desktop. Чистое согласование live-меток между обновлениями
+кэша вкладок — `reconcile_live_labels` в `domain/alias.rs`; UI хранит только кэш и
+вызывает доменную функцию. Это точка расширения для правил автоназначения алиасов и
+bulk reset без дублирования логики в UI.
 
 Разрешение ссылки на пресет (`resolve`): точное имя без учёта регистра → полный UUID →
 hex-префикс UUID (дефисы игнорируются, минимум 4 символа). Неоднозначный префикс —
@@ -581,8 +609,12 @@ write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  re
 crates/desktop/src/
 ├─ main.rs            // windows-subsystem бинарь: DPI awareness, single instance (named mutex),
 │                     // регистрация сообщения «показать настройки», скрытое окно трея, message loop
-├─ app.rs             // App (GWLP_USERDATA): меню трея, команды, фоновые действия
-│                     // (restore/save/preset), настройки, startup-prompt, палитра, tray_wnd_proc
+├─ app/               // App (GWLP_USERDATA), разбитый по ответственности:
+│                     // mod.rs (состояние, жизненный цикл), tray_menu.rs (меню и команды),
+│                     // actions.rs (фоновые restore/save/preset + payload-структуры),
+│                     // palette.rs (мост палитры), settings.rs (мост настроек),
+│                     // views.rs (тост прогресса), updates.rs (обновления),
+│                     // startup.rs (prompt после ребута), window_proc.rs (tray_wnd_proc)
 ├─ monitor.rs         // поток автоснимка: poll → AutosaveTracker → session.json, статус трея,
 │                     // обновление кэша вкладок для открытой палитры
 ├─ palette/           // окно палитры: mod (Win32/жизненный цикл), layout, hit_test,
@@ -680,7 +712,7 @@ crates/desktop/src/
   окно (`WM_NCHITTEST=HTCAPTION`), `Tab`/`Shift+Tab`/`Space`/`Enter`/`Esc`
   обрабатываются в `settings_wnd_proc` (поэтому `IsDialogMessageW` в главном цикле
   больше не нужен).
-* Сохранение пресета (`window_picker/`, `app.rs`): `Save current window as preset`
+* Сохранение пресета (`window_picker/`, `app/actions.rs`): `Save current window as preset`
   (палитра `>` и меню трея) запускает фоновый сбор окон через `collect_candidates`
   (`Explorer::windows()` в Z-order, только окна с вкладками, активная вкладка/локация через
   `location_text::display_location`, число вкладок, пометка Minimized). При 0 окнах —
@@ -986,3 +1018,6 @@ pub enum EngineEvent {
 | 6 | CLI-first, UI позже | сразу UI | ядро проверяется без UI, меньше мусора |
 | 7 | `Location` как enum + `Raw` | только String | типизация + forward-compat |
 | 8 | Планировщик отдельно от исполнителя | всё в одном | тестируемость и предсказуемость |
+| 9 | Модель `Settings` в `core`, чтение/запись в `store` через `SettingsStore` | держать настройки в `store` | единый контракт для core-сервисов, export/import и будущих настроек (язык, правила алиасов) |
+| 10 | `LabelService` и `reconcile_live_labels` в `core` | логика меток в desktop | один код для CLI/desktop, тестируемость без ОС, база для правил алиасов |
+| 11 | `app/` в desktop разбит по ответственности | один `app.rs` | новые UI-фичи не раздувают один файл и не конфликтуют по коду |
