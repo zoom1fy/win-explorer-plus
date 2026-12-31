@@ -11,15 +11,33 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowRect, HTCAPTION, HTCLIENT};
-use wxp_store::{
-    AUTOSAVE_INTERVAL_OPTIONS_MS, MAX_SNAPSHOT_LIMIT, MIN_SNAPSHOT_LIMIT,
+use wxp_core::{
+    AUTOSAVE_INTERVAL_OPTIONS_MS, Hotkey, MAX_SNAPSHOT_LIMIT, MIN_SNAPSHOT_LIMIT,
     normalize_autosave_interval_ms,
 };
+
+use crate::hotkey::HeldModifiers;
 
 use super::hit_test::{Focus, Hit, hit_test};
 use super::layout::{CLOSE_RECT, INFO_RECT};
 use super::render::{Brushes, Formats, create_formats};
 use super::{SettingsAction, SettingsKeyAction};
+
+/// Validation feedback while the hotkey capture field is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HotkeyCaptureError {
+    UnsupportedKey,
+    MissingModifier,
+}
+
+impl HotkeyCaptureError {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::UnsupportedKey => "Unsupported key — try another",
+            Self::MissingModifier => "Add Ctrl, Alt, Shift or Win",
+        }
+    }
+}
 
 /// Custom borderless settings dialog and its Direct2D resources.
 pub struct SettingsWindow {
@@ -37,6 +55,9 @@ pub struct SettingsWindow {
     pub(super) autosave_enabled: bool,
     pub(super) autosave_interval_ms: u64,
     pub(super) history_limit: usize,
+    pub(super) hotkey: Hotkey,
+    pub(super) capturing_hotkey: bool,
+    pub(super) hotkey_error: Option<HotkeyCaptureError>,
     pub(super) focus: Focus,
     pub(super) hover: Option<Hit>,
     pub(super) dark: bool,
@@ -79,6 +100,63 @@ impl SettingsWindow {
 
     pub(crate) fn history_limit(&self) -> usize {
         self.history_limit
+    }
+
+    pub(crate) fn hotkey(&self) -> Hotkey {
+        self.hotkey.clone()
+    }
+
+    pub(crate) fn is_capturing_hotkey(&self) -> bool {
+        self.capturing_hotkey
+    }
+
+    pub(crate) fn focus_lost(&mut self) {
+        if self.capturing_hotkey {
+            self.cancel_hotkey_capture();
+        }
+    }
+
+    fn start_hotkey_capture(&mut self) {
+        self.capturing_hotkey = true;
+        self.hotkey_error = None;
+        self.focus = Focus::Hotkey;
+        self.invalidate();
+    }
+
+    fn cancel_hotkey_capture(&mut self) {
+        self.capturing_hotkey = false;
+        self.hotkey_error = None;
+        self.invalidate();
+    }
+
+    fn capture_hotkey_key(&mut self, vk: u32, modifiers: HeldModifiers) {
+        if vk == u32::from(VK_ESCAPE.0) {
+            self.cancel_hotkey_capture();
+            return;
+        }
+        if crate::hotkey::is_modifier_vk(vk) {
+            return;
+        }
+        let Some(key) = crate::hotkey::key_from_vk(vk) else {
+            self.hotkey_error = Some(HotkeyCaptureError::UnsupportedKey);
+            self.invalidate();
+            return;
+        };
+        let Some(hotkey) = Hotkey::new(
+            modifiers.ctrl,
+            modifiers.alt,
+            modifiers.shift,
+            modifiers.win,
+            key,
+        ) else {
+            self.hotkey_error = Some(HotkeyCaptureError::MissingModifier);
+            self.invalidate();
+            return;
+        };
+        self.hotkey = hotkey;
+        self.capturing_hotkey = false;
+        self.hotkey_error = None;
+        self.invalidate();
     }
 
     /// Destroys the window and releases Direct2D resources.
@@ -128,7 +206,11 @@ impl SettingsWindow {
     }
 
     pub(crate) fn click(&mut self, x: i32, y: i32) -> SettingsAction {
-        match self.hit_at(x, y) {
+        let hit = self.hit_at(x, y);
+        if self.capturing_hotkey && !matches!(hit, Some(Hit::Hotkey)) {
+            self.cancel_hotkey_capture();
+        }
+        match hit {
             Some(Hit::Info) => {
                 self.toggle_about();
                 SettingsAction::None
@@ -163,6 +245,10 @@ impl SettingsWindow {
                 self.prompt_restore_enabled = !self.prompt_restore_enabled;
                 self.focus = Focus::PromptRestore;
                 self.invalidate();
+                SettingsAction::None
+            }
+            Some(Hit::Hotkey) => {
+                self.start_hotkey_capture();
                 SettingsAction::None
             }
             Some(Hit::Autosave) => {
@@ -227,7 +313,12 @@ impl SettingsWindow {
         self.invalidate();
     }
 
-    pub(crate) fn key(&mut self, vk: u32, backwards: bool) -> SettingsKeyAction {
+    pub(crate) fn key(&mut self, vk: u32, modifiers: HeldModifiers) -> SettingsKeyAction {
+        if self.capturing_hotkey {
+            self.capture_hotkey_key(vk, modifiers);
+            return SettingsKeyAction::None;
+        }
+        let backwards = modifiers.shift;
         if vk == u32::from(VK_ESCAPE.0) {
             if self.show_about {
                 self.set_about(false);
@@ -245,6 +336,10 @@ impl SettingsWindow {
                         SettingsKeyAction::None
                     }
                 };
+            }
+            if self.focus == Focus::Hotkey {
+                self.start_hotkey_capture();
+                return SettingsKeyAction::None;
             }
             return SettingsKeyAction::Save;
         }
@@ -287,6 +382,7 @@ impl SettingsWindow {
                     self.prompt_restore_enabled = !self.prompt_restore_enabled;
                     self.invalidate();
                 }
+                Focus::Hotkey => self.start_hotkey_capture(),
                 Focus::Autosave => {
                     self.autosave_enabled = !self.autosave_enabled;
                     self.invalidate();

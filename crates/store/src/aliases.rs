@@ -1,4 +1,4 @@
-use wxp_core::{ALIAS_SCHEMA_VERSION, AliasSnapshot, DomainError, StoreError};
+use wxp_core::{ALIAS_SCHEMA_VERSION, AliasSnapshot, AliasStore, DomainError, StoreError};
 
 use crate::Paths;
 use crate::json::{read_json, write_json};
@@ -48,6 +48,16 @@ impl FileAliasStore {
         let mut normalized = snapshot.clone();
         normalized.schema = ALIAS_SCHEMA_VERSION;
         write_json(&path, &normalized)
+    }
+}
+
+impl AliasStore for FileAliasStore {
+    fn load(&self) -> Result<Option<AliasSnapshot>, StoreError> {
+        Self::load(self)
+    }
+
+    fn save(&self, snapshot: &AliasSnapshot) -> Result<(), StoreError> {
+        Self::save(self, snapshot)
     }
 }
 

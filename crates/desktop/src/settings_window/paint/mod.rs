@@ -8,11 +8,13 @@ use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 
 use super::hit_test::{Focus, Hit};
 use super::layout::{
-    AUTOSAVE_Y, AUTOSTART_Y, CARD_H, CARD_W, CARD_X, DATA_H, DATA_Y, HISTORY_Y, INTERVAL_Y,
-    PROMPT_RESTORE_Y, RectF, SESSION_SECTION_Y, START_MINIMIZED_Y, STARTUP_SECTION_Y,
-    data_copy_rect, data_open_rect,
+    AUTOSAVE_Y, AUTOSTART_Y, CARD_H, CARD_W, CARD_X, DATA_H, DATA_Y, HISTORY_Y, HOTKEY_Y,
+    INTERVAL_Y, PROMPT_RESTORE_Y, RectF, SESSION_SECTION_Y, START_MINIMIZED_Y, STARTUP_SECTION_Y,
+    data_copy_rect, data_open_rect, hotkey_rect, hotkey_value_rect, scaled_rect,
 };
-use super::render::{Brushes, Formats, Theme};
+use super::render::{
+    Brushes, Formats, Theme, draw_text, fill_round, rect_from, set_brush_color, stroke_round,
+};
 use super::state::{SettingsWindow, format_interval};
 
 impl SettingsWindow {
@@ -53,7 +55,7 @@ impl SettingsWindow {
             formats,
             brushes,
             theme,
-            "Startup",
+            "General",
             STARTUP_SECTION_Y * scale,
         );
         self.draw_toggle_card(
@@ -106,6 +108,114 @@ impl SettingsWindow {
             "Restore prompt after restart",
             "Ask before reopening the previous session when Windows starts",
             self.prompt_restore_enabled,
+        );
+        self.draw_hotkey_row(target, formats, brushes, theme);
+    }
+
+    fn draw_hotkey_row(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        formats: &Formats,
+        brushes: &Brushes,
+        theme: &Theme,
+    ) {
+        let scale = self.scale;
+        let row = scaled_rect(hotkey_rect(), scale);
+        let active = self.focus == Focus::Hotkey || self.capturing_hotkey;
+        let fill = if active || self.hover == Some(Hit::Hotkey) {
+            theme.card_hover
+        } else {
+            theme.card
+        };
+        fill_round(target, &brushes.shape, row, 10.0 * scale, fill, 1.0);
+        let border = if self.hotkey_error.is_some() {
+            theme.error
+        } else if active {
+            theme.accent
+        } else {
+            theme.border
+        };
+        stroke_round(
+            target,
+            &brushes.shape,
+            row,
+            10.0 * scale,
+            border,
+            if active { 1.5 } else { 1.0 },
+        );
+
+        let label_right = (hotkey_value_rect().x - 12.0) * scale;
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            "Global hotkey",
+            &formats.card_title,
+            &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: (CARD_X + 16.0) * scale,
+                top: (HOTKEY_Y + 4.0) * scale,
+                right: label_right,
+                bottom: (HOTKEY_Y + 23.0) * scale,
+            },
+            &brushes.text,
+        );
+        let (description, description_color) = if let Some(error) = self.hotkey_error {
+            (error.message(), theme.error)
+        } else if self.capturing_hotkey {
+            ("Press shortcut…  Esc cancels", theme.secondary)
+        } else {
+            ("Open the command palette from anywhere", theme.secondary)
+        };
+        set_brush_color(&brushes.text, description_color);
+        draw_text(
+            target,
+            description,
+            &formats.card_desc,
+            &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: (CARD_X + 16.0) * scale,
+                top: (HOTKEY_Y + 23.0) * scale,
+                right: label_right,
+                bottom: (HOTKEY_Y + 42.0) * scale,
+            },
+            &brushes.text,
+        );
+
+        let pill = scaled_rect(hotkey_value_rect(), scale);
+        fill_round(
+            target,
+            &brushes.shape,
+            pill,
+            6.0 * scale,
+            if self.capturing_hotkey {
+                theme.button_secondary_hover
+            } else {
+                theme.button_secondary
+            },
+            1.0,
+        );
+        stroke_round(
+            target,
+            &brushes.shape,
+            pill,
+            6.0 * scale,
+            if self.capturing_hotkey {
+                theme.accent
+            } else {
+                theme.border
+            },
+            if self.capturing_hotkey { 1.5 } else { 1.0 },
+        );
+        let value = if self.capturing_hotkey {
+            "Press keys…".to_owned()
+        } else {
+            self.hotkey.to_string()
+        };
+        set_brush_color(&brushes.text, theme.text);
+        draw_text(
+            target,
+            &value,
+            &formats.hotkey,
+            &rect_from(pill),
+            &brushes.text,
         );
     }
 
@@ -195,9 +305,9 @@ impl SettingsWindow {
             &formats.card_title,
             &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
                 left: (CARD_X + 16.0) * scale,
-                top: (DATA_Y + 10.0) * scale,
+                top: (DATA_Y + 8.0) * scale,
                 right: (CARD_X + CARD_W - 16.0) * scale,
-                bottom: (DATA_Y + 30.0) * scale,
+                bottom: (DATA_Y + 26.0) * scale,
             },
             &brushes.text,
         );
@@ -208,9 +318,9 @@ impl SettingsWindow {
             &formats.card_desc,
             &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
                 left: (CARD_X + 16.0) * scale,
-                top: (DATA_Y + 30.0) * scale,
+                top: (DATA_Y + 26.0) * scale,
                 right: (CARD_X + CARD_W - 16.0) * scale,
-                bottom: (DATA_Y + 50.0) * scale,
+                bottom: (DATA_Y + 46.0) * scale,
             },
             &brushes.text,
         );

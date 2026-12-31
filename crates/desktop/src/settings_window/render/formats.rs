@@ -72,6 +72,15 @@ pub(in crate::settings_window) fn create_formats(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
         )?,
+        hotkey: create_format(
+            factory,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            12.5 * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        )?,
         badge: create_format(
             factory,
             "Segoe UI Variable Text",

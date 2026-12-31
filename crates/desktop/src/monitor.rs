@@ -6,10 +6,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use wxp_core::{
-    AutosaveDecision, AutosaveTracker, SessionService, SessionSnapshot, SessionSource, SessionStore,
+    AutosaveDecision, AutosaveTracker, MAX_INTERVAL_MS, MIN_POLL_INTERVAL_MS, SessionService,
+    SessionSnapshot, SessionSource, SessionStore, Settings,
 };
 use wxp_explorer::ExplorerClient;
-use wxp_store::{FileSessionStore, MAX_INTERVAL_MS, MIN_POLL_INTERVAL_MS, Paths, Settings};
+use wxp_store::{FileSessionStore, Paths};
 
 use crate::messages::WM_APP_PALETTE_REFRESH;
 use crate::status::set_status;

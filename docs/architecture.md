@@ -9,7 +9,7 @@
 
 1. **Ядро не знает про Windows.** Домен, сценарии и правила живут в `wxp-core` и тестируются без ОС.
 2. **Одна причина для изменения на модуль.** COM, UIA, Win32, файлы, UI — разные адаптеры, а не «utils».
-3. **Порты — только на реальных границах.** Три порта: `Explorer`, `PresetStore`, `SessionStore`. Никаких абстракций «на будущее».
+3. **Порты — только на реальных границах.** `Explorer`, `PresetStore`, `SessionStore`, `AliasStore`, `SettingsStore` — все соответствуют реально сохраняемым сущностям. Никаких абстракций «на будущее».
 4. **Планирование отдельно от исполнения.** Восстановление = чистая функция `plan()` + исполнитель. Планировщик тестируется таблицами, без Explorer.
 5. **Никаких гонок за состояние.** Один владелец UIA (MTA-поток), один писатель файлов (мьютекс), один экземпляр приложения.
 6. **Отказ одной вкладки не роняет восстановление.** Ошибки собираются в отчёт, а не всплывают наверх.
@@ -270,9 +270,28 @@ pub trait SessionStore {
     fn save(&self, session: &SessionSnapshot) -> Result<(), StoreError>;
     fn clear(&self) -> Result<(), StoreError>;
 }
+
+pub trait AliasStore {
+    fn load(&self) -> Result<Option<AliasSnapshot>, StoreError>;
+    fn save(&self, snapshot: &AliasSnapshot) -> Result<(), StoreError>;
+}
+
+pub trait SettingsStore {
+    fn load(&self) -> Result<Settings, StoreError>;
+    fn save(&self, settings: &Settings) -> Result<Settings, StoreError>;
+}
 ```
 
-Осознанно **нет** портов `Clock`, `IdGenerator`, `Logger`, `Config`. Время — `SystemTime::now()`, id — `Uuid::new_v4()`, логи — `tracing`, конфиг — структура в `core`. Это не мешает тестам, потому что планировщик времени не требует.
+Пять портов покрывают все сохраняемые сущности (`session`, `presets`, `aliases`, `settings`) и
+Explorer; `FileAliasStore`/`FileSettingsStore` реализуют порты в `wxp-store`, а UI и CLI
+работают через них и core-сервисы. Модель `Settings` (схема, константы, `sanitized()`)
+живёт в `wxp-core::settings`, файловый ввод-вывод — в `wxp-store`. Это даёт единый
+контракт для будущих export/import и настроек (язык, правила алиасов) без зависимости
+`core` от файловой системы.
+
+Осознанно **нет** портов `Clock`, `IdGenerator`, `Logger`. Время — `SystemTime::now()`,
+id — `Uuid::new_v4()`, логи — `tracing`. Это не мешает тестам, потому что планировщик
+времени не требует.
 
 ---
 
@@ -322,6 +341,15 @@ impl PresetService<'_> {
 
 Оба сервиса восстанавливают окна через **одну** функцию
 `restore_windows(explorer, &[WindowSnapshot], policy, sink)` — логика восстановления не дублируется.
+Планировщик и исполнитель разнесены по модулям `services/restore/plan.rs` и
+`services/restore/execute.rs`.
+
+Метки вкладок (алиасы и цвета) обслуживает `LabelService` (`services/labels.rs`) поверх
+порта `AliasStore`: загрузка `TabLabels`, сохранение записей и перенос меток при restore
+выполняются одинаково для CLI и desktop. Чистое согласование live-меток между обновлениями
+кэша вкладок — `reconcile_live_labels` в `domain/alias.rs`; UI хранит только кэш и
+вызывает доменную функцию. Это точка расширения для правил автоназначения алиасов и
+bulk reset без дублирования логики в UI.
 
 Разрешение ссылки на пресет (`resolve`): точное имя без учёта регистра → полный UUID →
 hex-префикс UUID (дефисы игнорируются, минимум 4 символа). Неоднозначный префикс —
@@ -538,7 +566,7 @@ write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  re
 
 * Каждый сохраняемый JSON начинается с поля `"schema": <u32>`. Сейчас:
   `session.json` и файлы пресетов — `SCHEMA_VERSION = 1`, `settings.json` —
-  `SETTINGS_SCHEMA = 1`, `aliases.json` — `ALIAS_SCHEMA_VERSION = 2`.
+  `SETTINGS_SCHEMA = 2`, `aliases.json` — `ALIAS_SCHEMA_VERSION = 2`.
 * Номер схемы монотонно растёт. Любое изменение сохранённого контракта (новое
   обязательное поле, удаление или переименование поля, смена смысла/формата)
   увеличивает `schema`; для каждого шага `N-1 -> N` в читателе есть миграция и
@@ -581,8 +609,12 @@ write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  re
 crates/desktop/src/
 ├─ main.rs            // windows-subsystem бинарь: DPI awareness, single instance (named mutex),
 │                     // регистрация сообщения «показать настройки», скрытое окно трея, message loop
-├─ app.rs             // App (GWLP_USERDATA): меню трея, команды, фоновые действия
-│                     // (restore/save/preset), настройки, startup-prompt, палитра, tray_wnd_proc
+├─ app/               // App (GWLP_USERDATA), разбитый по ответственности:
+│                     // mod.rs (состояние, жизненный цикл), tray_menu.rs (меню и команды),
+│                     // actions.rs (фоновые restore/save/preset + payload-структуры),
+│                     // palette.rs (мост палитры), settings.rs (мост настроек),
+│                     // views.rs (тост прогресса), updates.rs (обновления),
+│                     // startup.rs (prompt после ребута), window_proc.rs (tray_wnd_proc)
 ├─ monitor.rs         // поток автоснимка: poll → AutosaveTracker → session.json, статус трея,
 │                     // обновление кэша вкладок для открытой палитры
 ├─ palette/           // окно палитры: mod (Win32/жизненный цикл), layout, hit_test,
@@ -601,6 +633,7 @@ crates/desktop/src/
 ├─ message_dialog/    // подтверждения/алерты: mod, layout, hit_test, state, render
 ├─ window_picker/     // выбор окна для пресета: mod, layout, hit_test, state, render
 ├─ overlay_menu_view/ // popup контекстного меню: mod, state, render (раскладка — overlay_menu.rs)
+├─ hotkey.rs          // глобальный хоткей: VK ↔ имя клавиши, модификаторы, Register/UnregisterHotKey
 ├─ location_text.rs   // человекочитаемая локация вкладки для вторичных строк UI (без raw CLSID)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
 ├─ clipboard.rs       // копирование текста в буфер обмена (Win32 clipboard API)
@@ -636,12 +669,23 @@ crates/desktop/src/
   уничтожается. Сбой создания окна логируется и не прерывает restore (статус трея и
   уведомления работают как раньше).
 * `settings.json` (`wxp_store::Settings`): `autosave.{enabled, poll_interval_ms, debounce_ms, history_limit}`,
-  `startup.{prompt_restore, start_minimized}`; `poll_interval_ms` нормализуется к пресетам
+  `startup.{prompt_restore, start_minimized}`, `hotkey.{ctrl, alt, shift, win, key}`
+  (схема 2; в файлах схемы 1 отсутствующий `hotkey` получает дефолт
+  `Ctrl+Shift+E`, регистронезависимый ключ нормализуется, пустой набор
+  модификаторов или неизвестная клавиша откатываются к дефолту); `poll_interval_ms` нормализуется к пресетам
   `AUTOSAVE_INTERVAL_OPTIONS_MS` (10 с / 30 с / 60 с / 5 мин), остальные значения клампятся
   (`MIN_SNAPSHOT_LIMIT..MAX_SNAPSHOT_LIMIT`), битый JSON уходит в `corrupt/` и заменяется
   дефолтами. Галочка autostart читает/пишет реестр, а не `settings.json`; при
   `start_minimized = false` без флага `--background` приложение открывает окно настроек
   при запуске, а команда автозапуска пишется без `--background`.
+* Глобальный хоткей (`hotkey.rs`, `app/hotkey.rs`): при старте регистрируется
+  `settings.hotkey`; при ошибке `RegisterHotKey` (комбинация занята другим
+  приложением) показывается трей-уведомление с текстом конфликта и подсказкой
+  выбрать другой хоткей в настройках. Сохранение настроек с новой комбинацией
+  сначала снимает старую и пробует зарегистрировать новую; при конфликте
+  возвращает старую, показывает модальный диалог ошибки и не сохраняет файл
+  (окно настроек остаётся открытым). Пункт трея «Open palette» показывает
+  текущую комбинацию.
 * Автообновление (`updater.rs`, `wxp-update`): при старте (если не `WXP_UPDATE_DISABLE=1`)
   запускается останавливаемый поток `wxp-update-auto`: ждёт 10 с (`WXP_UPDATE_INITIAL_DELAY_MS`
   для тестов), проверяет последний GitHub Release (по умолчанию
@@ -675,12 +719,17 @@ crates/desktop/src/
   stepper-строки autosave interval (варианты 10 с / 30 с / 60 с / 5 мин) и snapshot limit
   (кнопки `-`/`+`, `Left`/`Right` с клавиатуры; snapshot limit доступен всегда),
   карточка Data folder с кнопками Open folder / Copy path (открытие папки через `ShellExecuteW`,
-  копирование пути в буфер обмена), подсказка хоткеев и кнопки Cancel/Save; состояния наведения/фокуса и hit-testing
+  копирование пути в буфер обмена), строка Global hotkey (клик/Enter/Space запускает
+  захват комбинации: модификаторы читаются `GetKeyState`, поддерживаются буквы,
+  цифры, `F1`–`F24` и именованные клавиши, `Esc` отменяет захват, `WM_SYSKEYDOWN`/`WM_SYSCHAR`
+  обрабатываются для Alt-комбинаций; на время захвата текущий хоткей снимается
+  с регистрации и возвращается после захвата/отмены/потери фокуса/закрытия окна),
+  подсказка хоткеев и кнопки Cancel/Save; состояния наведения/фокуса и hit-testing
   считаются в DIP и масштабируются по DPI (`WM_DPICHANGED`), заголовок перетаскивает
   окно (`WM_NCHITTEST=HTCAPTION`), `Tab`/`Shift+Tab`/`Space`/`Enter`/`Esc`
   обрабатываются в `settings_wnd_proc` (поэтому `IsDialogMessageW` в главном цикле
   больше не нужен).
-* Сохранение пресета (`window_picker/`, `app.rs`): `Save current window as preset`
+* Сохранение пресета (`window_picker/`, `app/actions.rs`): `Save current window as preset`
   (палитра `>` и меню трея) запускает фоновый сбор окон через `collect_candidates`
   (`Explorer::windows()` в Z-order, только окна с вкладками, активная вкладка/локация через
   `location_text::display_location`, число вкладок, пометка Minimized). При 0 окнах —
@@ -706,7 +755,8 @@ crates/desktop/src/
   кастомное окно используется нативный `MessageBoxW` как fallback.
 * Палитра (`palette/`, `tab_index.rs`): скрытое `WS_POPUP`-окно
   (`WxpPaletteWindow`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `WM_NCCALCSIZE` без рамки,
-  `WM_NCHITTEST=HTCLIENT`); по `Ctrl+Shift+E` (`RegisterHotKey` на окне трея) или
+  `WM_NCHITTEST=HTCLIENT`); по глобальному хоткею (по умолчанию `Ctrl+Shift+E`,
+  `RegisterHotKey` на окне трея) или
   пункту меню показывается в верхней части монитора с курсором. Отрисовка —
   Direct2D и DirectWrite (Segoe UI Variable с fallback на Segoe UI), DWM transient
   backdrop (`DWMSBT_TRANSIENTWINDOW`), `DWMWCP_ROUND`,
@@ -986,3 +1036,6 @@ pub enum EngineEvent {
 | 6 | CLI-first, UI позже | сразу UI | ядро проверяется без UI, меньше мусора |
 | 7 | `Location` как enum + `Raw` | только String | типизация + forward-compat |
 | 8 | Планировщик отдельно от исполнителя | всё в одном | тестируемость и предсказуемость |
+| 9 | Модель `Settings` в `core`, чтение/запись в `store` через `SettingsStore` | держать настройки в `store` | единый контракт для core-сервисов, export/import и будущих настроек (язык, правила алиасов) |
+| 10 | `LabelService` и `reconcile_live_labels` в `core` | логика меток в desktop | один код для CLI/desktop, тестируемость без ОС, база для правил алиасов |
+| 11 | `app/` в desktop разбит по ответственности | один `app.rs` | новые UI-фичи не раздувают один файл и не конфликтуют по коду |

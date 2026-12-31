@@ -40,9 +40,10 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetSystemMetrics,
     GetWindowLongPtrW, IDC_ARROW, LoadCursorW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_APPWINDOW, WS_POPUP, WS_THICKFRAME,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_CHAR, WM_CLOSE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
 
@@ -51,7 +52,7 @@ use crate::app_icon;
 use crate::autostart;
 use crate::palette::system_uses_dark_theme;
 use crate::win;
-use wxp_store::{MAX_SNAPSHOT_LIMIT, MIN_SNAPSHOT_LIMIT, normalize_autosave_interval_ms};
+use wxp_core::{Hotkey, MAX_SNAPSHOT_LIMIT, MIN_SNAPSHOT_LIMIT, normalize_autosave_interval_ms};
 
 use self::hit_test::Focus;
 use self::layout::{HEIGHT, WIDTH};
@@ -95,6 +96,7 @@ impl SettingsWindow {
             app.settings.autosave.enabled,
             app.settings.autosave.poll_interval_ms,
             app.settings.autosave.history_limit,
+            app.settings.hotkey.clone(),
             app.paths.root().display().to_string(),
             app_ptr,
         )
@@ -107,6 +109,7 @@ impl SettingsWindow {
         autosave_enabled: bool,
         autosave_interval_ms: u64,
         history_limit: usize,
+        hotkey: Hotkey,
         data_path: String,
         app_ptr: *mut App,
     ) -> anyhow::Result<Self> {
@@ -196,6 +199,9 @@ impl SettingsWindow {
             autosave_enabled,
             autosave_interval_ms: normalize_autosave_interval_ms(autosave_interval_ms),
             history_limit: history_limit.clamp(MIN_SNAPSHOT_LIMIT, MAX_SNAPSHOT_LIMIT),
+            hotkey,
+            capturing_hotkey: false,
+            hotkey_error: None,
             focus: Focus::Autostart,
             hover: None,
             dark,
@@ -316,6 +322,30 @@ unsafe extern "system" fn settings_wnd_proc(
             app.settings_key(wparam.0 as u32);
             LRESULT(0)
         }
+        WM_CHAR => {
+            if app.settings_is_capturing_hotkey() {
+                LRESULT(0)
+            } else {
+                // SAFETY: default handling for translated characters.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_SYSKEYDOWN => {
+            if app.settings_is_capturing_hotkey() {
+                app.settings_key(wparam.0 as u32);
+                LRESULT(0)
+            } else {
+                // SAFETY: default handling for system key combinations such as Alt+F4.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        // The settings window has no menu mnemonics; suppressing WM_SYSCHAR also
+        // prevents a beep after Alt-based hotkey capture.
+        WM_SYSCHAR => LRESULT(0),
+        WM_KILLFOCUS => {
+            app.settings_focus_lost();
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             let dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let suggested = lparam.0 as *const RECT;
@@ -349,9 +379,12 @@ unsafe extern "system" fn settings_wnd_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::layout::{CLOSE_RECT, update_button_rect};
+    use super::layout::{CLOSE_RECT, hotkey_rect, update_button_rect};
     use super::*;
+    use crate::hotkey::HeldModifiers;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_ESCAPE};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, HTCAPTION, HTCLIENT};
+    use wxp_core::Hotkey;
 
     #[test]
     fn creates_hit_tests_and_destroys_the_settings_window() {
@@ -361,6 +394,7 @@ mod tests {
             true,
             30_000,
             5,
+            Hotkey::default(),
             r"C:\data".to_owned(),
             std::ptr::null_mut(),
         )
@@ -400,5 +434,57 @@ mod tests {
         assert!(
             !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
         );
+    }
+
+    #[test]
+    fn captures_hotkeys_with_modifiers_and_cancels_with_escape() {
+        let mut window = SettingsWindow::create_with(
+            true,
+            true,
+            true,
+            30_000,
+            5,
+            Hotkey::default(),
+            r"C:\data".to_owned(),
+            std::ptr::null_mut(),
+        )
+        .expect("settings window");
+        let rect = hotkey_rect();
+        let click_x = ((rect.x + rect.w / 2.0) * window.scale).round() as i32;
+        let click_y = ((rect.y + rect.h / 2.0) * window.scale).round() as i32;
+        assert!(matches!(
+            window.click(click_x, click_y),
+            SettingsAction::None
+        ));
+        assert!(window.is_capturing_hotkey());
+
+        // Modifier-only key presses keep capture active.
+        let _ = window.key(u32::from(VK_CONTROL.0), HeldModifiers::default());
+        assert!(window.is_capturing_hotkey());
+
+        // A bare key is rejected and capture stays active.
+        let _ = window.key(u32::from(b'K'), HeldModifiers::default());
+        assert!(window.is_capturing_hotkey());
+        assert_eq!(window.hotkey(), Hotkey::default());
+
+        // Modifier + key captures a new binding.
+        let modifiers = HeldModifiers {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+        };
+        let _ = window.key(u32::from(b'K'), modifiers);
+        assert!(!window.is_capturing_hotkey());
+        assert_eq!(window.hotkey().to_string(), "Ctrl+Alt+K");
+
+        // Esc cancels an in-progress capture and keeps the previous binding.
+        let _ = window.click(click_x, click_y);
+        assert!(window.is_capturing_hotkey());
+        let _ = window.key(u32::from(VK_ESCAPE.0), modifiers);
+        assert!(!window.is_capturing_hotkey());
+        assert_eq!(window.hotkey().to_string(), "Ctrl+Alt+K");
+
+        window.destroy();
     }
 }
