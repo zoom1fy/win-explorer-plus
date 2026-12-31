@@ -28,7 +28,7 @@ pub use services::{
     RestoreStage, RestoreWarning, SessionError, SessionService, plan_restore, restore_windows,
 };
 pub use settings::{
-    AUTOSAVE_INTERVAL_OPTIONS_MS, AutosaveSettings, MAX_INTERVAL_MS, MAX_SNAPSHOT_LIMIT,
-    MIN_POLL_INTERVAL_MS, MIN_SNAPSHOT_LIMIT, SESSION_HISTORY_LIMIT, SETTINGS_SCHEMA, Settings,
-    StartupSettings, normalize_autosave_interval_ms,
+    AUTOSAVE_INTERVAL_OPTIONS_MS, AutosaveSettings, Hotkey, HotkeyKey, MAX_INTERVAL_MS,
+    MAX_SNAPSHOT_LIMIT, MIN_POLL_INTERVAL_MS, MIN_SNAPSHOT_LIMIT, SESSION_HISTORY_LIMIT,
+    SETTINGS_SCHEMA, Settings, StartupSettings, normalize_autosave_interval_ms,
 };

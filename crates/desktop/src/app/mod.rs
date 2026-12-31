@@ -9,9 +9,8 @@ use uuid::Uuid;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F3, VK_HOME, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_SHIFT, VK_UP,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F3, VK_HOME,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
@@ -74,6 +73,7 @@ const HOTKEY_ID: i32 = 1;
 const APP_TITLE: &str = "WinExplorer+";
 
 mod actions;
+mod hotkey;
 mod palette;
 mod settings;
 mod startup;
@@ -115,6 +115,7 @@ pub struct App {
     palette_open: Arc<AtomicBool>,
     overlay_active: Arc<AtomicBool>,
     hotkey_registered: bool,
+    hotkey_suspended_for_capture: bool,
     safe_mode: bool,
     ready_update: Option<ReadyUpdate>,
     update_checking: Arc<AtomicBool>,
@@ -162,6 +163,7 @@ impl App {
             palette_open: Arc::new(AtomicBool::new(false)),
             overlay_active: Arc::new(AtomicBool::new(false)),
             hotkey_registered: false,
+            hotkey_suspended_for_capture: false,
             safe_mode,
             ready_update: None,
             update_checking: Arc::new(AtomicBool::new(false)),
@@ -182,25 +184,7 @@ impl App {
             }
         }
 
-        // SAFETY: registers the global hotkey on our own tray window; released in `shutdown`.
-        match unsafe {
-            RegisterHotKey(
-                Some(self.hwnd),
-                HOTKEY_ID,
-                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                u32::from(b'E'),
-            )
-        } {
-            Ok(()) => self.hotkey_registered = true,
-            Err(error) => {
-                tracing::warn!(%error, "failed to register Ctrl+Shift+E");
-                self.tray.notify(
-                    APP_TITLE,
-                    "Ctrl+Shift+E is already in use by another application.",
-                    true,
-                );
-            }
-        }
+        self.register_startup_hotkey();
 
         let alias_store = FileAliasStore::new(self.paths.clone());
         let pending_aliases = match LabelService::new(&alias_store).records() {
@@ -279,13 +263,7 @@ impl App {
     /// Stops background threads and removes the tray icon; called on WM_CLOSE
     /// while the window still exists.
     pub fn shutdown(&mut self) {
-        if self.hotkey_registered {
-            // SAFETY: releases the hotkey registered in `start`.
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
-            }
-            self.hotkey_registered = false;
-        }
+        self.unregister_hotkey();
         self.hide_palette();
         self.close_restore_progress();
         if let Some(overlay) = self.tab_overlay.take() {

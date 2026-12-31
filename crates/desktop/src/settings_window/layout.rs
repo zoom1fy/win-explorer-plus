@@ -4,27 +4,30 @@ pub(super) const WIDTH: f32 = 540.0;
 pub(super) const HEIGHT: f32 = 680.0;
 pub(super) const CARD_X: f32 = 24.0;
 pub(super) const CARD_W: f32 = 492.0;
-pub(super) const CARD_H: f32 = 64.0;
-pub(super) const VALUE_ROW_H: f32 = 46.0;
+pub(super) const CARD_H: f32 = 60.0;
+pub(super) const VALUE_ROW_H: f32 = 44.0;
 pub(super) const STARTUP_SECTION_Y: f32 = 76.0;
-pub(super) const SESSION_SECTION_Y: f32 = 312.0;
-pub(super) const AUTOSTART_Y: f32 = 96.0;
-pub(super) const START_MINIMIZED_Y: f32 = 166.0;
-pub(super) const PROMPT_RESTORE_Y: f32 = 236.0;
-pub(super) const AUTOSAVE_Y: f32 = 330.0;
-pub(super) const INTERVAL_Y: f32 = 400.0;
-pub(super) const HISTORY_Y: f32 = 452.0;
+pub(super) const SESSION_SECTION_Y: f32 = 340.0;
+pub(super) const AUTOSTART_Y: f32 = 94.0;
+pub(super) const START_MINIMIZED_Y: f32 = 158.0;
+pub(super) const PROMPT_RESTORE_Y: f32 = 222.0;
+pub(super) const HOTKEY_Y: f32 = 286.0;
+pub(super) const AUTOSAVE_Y: f32 = 358.0;
+pub(super) const INTERVAL_Y: f32 = 422.0;
+pub(super) const HISTORY_Y: f32 = 470.0;
 pub(super) const STEPPER_BUTTON: f32 = 28.0;
 pub(super) const STEPPER_GAP: f32 = 6.0;
 pub(super) const STEPPER_VALUE_W: f32 = 76.0;
-pub(super) const DATA_Y: f32 = 508.0;
-pub(super) const DATA_H: f32 = 100.0;
+pub(super) const HOTKEY_VALUE_W: f32 = 156.0;
+pub(super) const HOTKEY_VALUE_H: f32 = 28.0;
+pub(super) const DATA_Y: f32 = 520.0;
+pub(super) const DATA_H: f32 = 88.0;
 pub(super) const DATA_OPEN_X: f32 = CARD_X + 16.0;
 pub(super) const DATA_OPEN_W: f32 = 124.0;
 pub(super) const DATA_COPY_X: f32 = DATA_OPEN_X + DATA_OPEN_W + 8.0;
 pub(super) const DATA_COPY_W: f32 = 112.0;
-pub(super) const DATA_BUTTON_Y: f32 = DATA_Y + 58.0;
-pub(super) const DATA_BUTTON_H: f32 = 30.0;
+pub(super) const DATA_BUTTON_Y: f32 = DATA_Y + 52.0;
+pub(super) const DATA_BUTTON_H: f32 = 28.0;
 pub(super) const BUTTON_W: f32 = 96.0;
 pub(super) const BUTTON_H: f32 = 36.0;
 pub(super) const BUTTON_Y: f32 = 624.0;
@@ -65,6 +68,24 @@ pub(super) struct RectF {
 impl RectF {
     pub(super) fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+pub(super) fn hotkey_rect() -> RectF {
+    RectF {
+        x: CARD_X,
+        y: HOTKEY_Y,
+        w: CARD_W,
+        h: VALUE_ROW_H,
+    }
+}
+
+pub(super) fn hotkey_value_rect() -> RectF {
+    RectF {
+        x: CARD_X + CARD_W - 16.0 - HOTKEY_VALUE_W,
+        y: HOTKEY_Y + (VALUE_ROW_H - HOTKEY_VALUE_H) / 2.0,
+        w: HOTKEY_VALUE_W,
+        h: HOTKEY_VALUE_H,
     }
 }
 

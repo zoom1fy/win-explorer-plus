@@ -52,6 +52,7 @@ impl App {
         let autosave_wanted = window.autosave_checked();
         let autosave_interval_wanted = window.autosave_interval_ms();
         let history_limit_wanted = window.history_limit();
+        let hotkey_wanted = window.hotkey();
 
         let autostart_changed = autostart_wanted != autostart::is_enabled();
         let startup_command_changed =
@@ -80,6 +81,23 @@ impl App {
         settings.autosave.enabled = autosave_wanted;
         settings.autosave.poll_interval_ms = autosave_interval_wanted;
         settings.autosave.history_limit = history_limit_wanted;
+        settings.hotkey = hotkey_wanted.clone();
+
+        let hotkey_changed = hotkey_wanted != self.settings.hotkey;
+        if hotkey_changed {
+            if let Err(error) = self.transition_hotkey(&hotkey_wanted) {
+                tracing::warn!(%error, hotkey = %hotkey_wanted, "failed to register global hotkey");
+                self.show_error_dialog(&crate::hotkey::conflict_message(&hotkey_wanted));
+                return;
+            }
+        } else if !self.hotkey_registered {
+            // Best-effort retry of the unchanged shortcut (for example if the
+            // conflicting application has released it since startup).
+            if let Err(error) = self.transition_hotkey(&hotkey_wanted) {
+                tracing::debug!(%error, hotkey = %hotkey_wanted, "global hotkey is still unavailable");
+            }
+        }
+
         let store = FileSettingsStore::new(self.paths.clone());
         match store.save(&settings) {
             Ok(saved) => {
@@ -92,7 +110,19 @@ impl App {
                 self.settings = saved;
                 self.close_settings_window();
             }
-            Err(error) => self.show_error_dialog(&format!("Cannot save settings: {error}")),
+            Err(error) => {
+                if hotkey_changed {
+                    let previous = self.settings.hotkey.clone();
+                    if let Err(rollback) = self.transition_hotkey(&previous) {
+                        tracing::warn!(
+                            %rollback,
+                            hotkey = %previous,
+                            "failed to roll back global hotkey after a settings save error"
+                        );
+                    }
+                }
+                self.show_error_dialog(&format!("Cannot save settings: {error}"));
+            }
         }
     }
 
@@ -100,6 +130,7 @@ impl App {
         if let Some(window) = self.settings_window.take() {
             window.destroy();
         }
+        self.resume_hotkey_after_capture();
     }
 
     pub(crate) fn settings_render(&mut self) {
@@ -128,11 +159,13 @@ impl App {
     }
 
     pub(crate) fn settings_click(&mut self, x: i32, y: i32) {
+        let was_capturing = self.settings_is_capturing_hotkey();
         let action = self
             .settings_window
             .as_mut()
             .map(|window| window.click(x, y))
             .unwrap_or(SettingsAction::None);
+        self.sync_hotkey_capture(was_capturing);
         match action {
             SettingsAction::Save => self.apply_settings_from_window(),
             SettingsAction::Cancel => self.close_settings_window(),
@@ -145,13 +178,14 @@ impl App {
     }
 
     pub(crate) fn settings_key(&mut self, vk: u32) {
-        // SAFETY: GetKeyState reads the calling thread's keyboard state; high bit = pressed.
-        let backwards = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        let modifiers = crate::hotkey::held_modifiers();
+        let was_capturing = self.settings_is_capturing_hotkey();
         let action = self
             .settings_window
             .as_mut()
-            .map(|window| window.key(vk, backwards))
+            .map(|window| window.key(vk, modifiers))
             .unwrap_or(SettingsKeyAction::None);
+        self.sync_hotkey_capture(was_capturing);
         match action {
             SettingsKeyAction::Save => self.apply_settings_from_window(),
             SettingsKeyAction::Cancel => self.close_settings_window(),
@@ -160,6 +194,29 @@ impl App {
             SettingsKeyAction::OpenRepository => self.open_repository(),
             SettingsKeyAction::Update => self.handle_settings_update(),
             SettingsKeyAction::None => {}
+        }
+    }
+
+    pub(crate) fn settings_is_capturing_hotkey(&self) -> bool {
+        self.settings_window
+            .as_ref()
+            .is_some_and(SettingsWindow::is_capturing_hotkey)
+    }
+
+    pub(crate) fn settings_focus_lost(&mut self) {
+        let was_capturing = self.settings_is_capturing_hotkey();
+        if let Some(window) = self.settings_window.as_mut() {
+            window.focus_lost();
+        }
+        self.sync_hotkey_capture(was_capturing);
+    }
+
+    fn sync_hotkey_capture(&mut self, was_capturing: bool) {
+        let now_capturing = self.settings_is_capturing_hotkey();
+        if !was_capturing && now_capturing {
+            self.suspend_hotkey_for_capture();
+        } else if was_capturing && !now_capturing {
+            self.resume_hotkey_after_capture();
         }
     }
 

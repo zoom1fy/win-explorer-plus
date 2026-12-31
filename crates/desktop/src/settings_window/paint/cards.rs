@@ -195,9 +195,9 @@ impl SettingsWindow {
             &formats.card_title,
             &D2D_RECT_F {
                 left: (CARD_X + 16.0) * scale,
-                top: (row_y + 5.0) * scale,
+                top: (row_y + 4.0) * scale,
                 right: label_right,
-                bottom: (row_y + 24.0) * scale,
+                bottom: (row_y + 23.0) * scale,
             },
             &brushes.text,
         );
@@ -208,9 +208,9 @@ impl SettingsWindow {
             &formats.card_desc,
             &D2D_RECT_F {
                 left: (CARD_X + 16.0) * scale,
-                top: (row_y + 24.0) * scale,
+                top: (row_y + 23.0) * scale,
                 right: label_right,
-                bottom: (row_y + 43.0) * scale,
+                bottom: (row_y + 42.0) * scale,
             },
             &brushes.text,
         );

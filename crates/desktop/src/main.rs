@@ -28,6 +28,7 @@ mod app_icon;
 mod autostart;
 mod clipboard;
 mod folder_icon;
+mod hotkey;
 mod location_text;
 mod message_dialog;
 mod messages;

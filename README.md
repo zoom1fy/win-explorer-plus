@@ -32,18 +32,21 @@ UI Automation APIs, then restores them on demand.
   hides itself automatically without stealing focus.
 - **Settings window** — toggle autostart, minimized startup, autosave and the
   restore prompt; pick the autosave interval (10 s, 30 s, 60 s or 5 min) with
-  the `-` / `+` stepper (or Left/Right when focused), and adjust the snapshot
-  history limit the same way. The Data folder card can open the data folder or
-  copy its path to the clipboard.
+  the `-` / `+` stepper (or Left/Right when focused), adjust the snapshot
+  history limit the same way, and record a new global hotkey (click the hotkey
+  row and press the combination; `Esc` cancels). The Data folder card can open
+  the data folder or copy its path to the clipboard.
 - **Presets** — save an Explorer window with all its tabs as a preset and
   restore, rename or delete presets from the tray menu or the palette. With one
   window open it is saved directly; with several windows a picker lists them
   topmost first (with tab location and tab count) so you choose the one to
   capture. The CLI `wxp preset save <name>` saves the topmost non-minimized
   window.
-- **Command palette** — press `Ctrl+Shift+E` to search all open tabs by title or
-  path and jump to them. Type `>` to switch to commands (restore/save session,
-  save preset, open settings) and to manage presets.
+- **Command palette** — press `Ctrl+Shift+E` (configurable in Settings) to
+  search all open tabs by title or path and jump to them. Type `>` to switch to
+  commands (restore/save session, save preset, open settings) and to manage
+  presets. If another application already owns the chosen shortcut,
+  WinExplorer+ shows a conflict notification and keeps the previous binding.
 - **Tab aliases and colors** — press `F2` on a tab to give it a display alias (up
   to 20 characters) and `F3` to cycle its color. Aliases are searchable and
   persist across restarts; aliases and colors are also stored in saved sessions
@@ -121,7 +124,7 @@ them artifacts are unsigned. Output goes to `dist/`.
 
 | Context | Key | Action |
 |---|---|---|
-| Global | `Ctrl+Shift+E` | Open/close the palette |
+| Global | `Ctrl+Shift+E` (default, configurable) | Open/close the palette |
 | Palette | `Enter` | Switch to tab, run command or restore preset |
 | Palette | `F2` | Rename selected tab alias or preset |
 | Palette | `F3` | Cycle selected tab color |
@@ -146,7 +149,7 @@ Everything is stored under `%APPDATA%\WinExplorerPlus`:
 - `sessions/` — last five session snapshots;
 - `presets/<uuid>.json` — named presets;
 - `aliases.json` — live tab aliases and colors;
-- `settings.json` — autosave and startup settings;
+- `settings.json` — autosave, startup and global hotkey settings;
 - `logs/` — application logs.
 
 ## Developer CLI

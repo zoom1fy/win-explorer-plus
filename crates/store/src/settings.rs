@@ -73,8 +73,9 @@ pub fn save_settings(paths: &Paths, settings: &Settings) -> Result<Settings, Sto
 mod tests {
     use super::*;
     use wxp_core::{
-        AUTOSAVE_INTERVAL_OPTIONS_MS, MAX_INTERVAL_MS, MAX_SNAPSHOT_LIMIT, MIN_POLL_INTERVAL_MS,
-        MIN_SNAPSHOT_LIMIT, SESSION_HISTORY_LIMIT, normalize_autosave_interval_ms,
+        AUTOSAVE_INTERVAL_OPTIONS_MS, Hotkey, HotkeyKey, MAX_INTERVAL_MS, MAX_SNAPSHOT_LIMIT,
+        MIN_POLL_INTERVAL_MS, MIN_SNAPSHOT_LIMIT, SESSION_HISTORY_LIMIT,
+        normalize_autosave_interval_ms,
     };
 
     fn paths(dir: &tempfile::TempDir) -> Paths {
@@ -106,6 +107,7 @@ mod tests {
         assert!(settings.autosave.enabled);
         assert!(settings.startup.prompt_restore);
         assert!(settings.startup.start_minimized);
+        assert_eq!(settings.hotkey, Hotkey::default());
         assert!(paths.settings_file().exists());
     }
 
@@ -119,6 +121,14 @@ mod tests {
         settings.autosave.history_limit = 8;
         settings.startup.prompt_restore = false;
         settings.startup.start_minimized = false;
+        settings.hotkey = Hotkey::new(
+            true,
+            true,
+            false,
+            false,
+            HotkeyKey::parse("K").expect("key"),
+        )
+        .expect("hotkey");
 
         let saved = save_settings(&paths, &settings).expect("save");
         assert_eq!(saved, settings);
@@ -143,36 +153,55 @@ mod tests {
         assert_eq!(settings.autosave.history_limit, SESSION_HISTORY_LIMIT);
         assert!(settings.startup.prompt_restore);
         assert!(settings.startup.start_minimized);
+        assert_eq!(settings.hotkey, Hotkey::default());
     }
 
     #[test]
-    fn legacy_settings_are_rewritten_with_current_schema_on_save() {
+    fn schema_one_settings_migrate_to_schema_two_with_the_default_hotkey() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = paths(&dir);
-        let legacy = br#"{ "autosave": { "enabled": false } }"#;
+        let legacy = br#"{ "schema": 1, "autosave": { "enabled": false } }"#;
         std::fs::write(paths.settings_file(), legacy).expect("write");
 
         let settings = load_settings(&paths).expect("load");
+        assert!(!settings.autosave.enabled);
+        assert_eq!(settings.hotkey, Hotkey::default());
         assert_eq!(std::fs::read(paths.settings_file()).expect("read"), legacy);
 
         save_settings(&paths, &settings).expect("save");
         let written = std::fs::read_to_string(paths.settings_file()).expect("read");
         assert!(written.contains(&format!("\"schema\": {SETTINGS_SCHEMA}")));
         assert!(written.contains("\"prompt_restore\": true"));
+        assert!(written.contains("\"hotkey\""));
+        assert!(written.contains("\"key\": \"E\""));
+    }
+
+    #[test]
+    fn invalid_hotkey_falls_back_to_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths(&dir);
+        std::fs::write(
+            paths.settings_file(),
+            br#"{ "schema": 2, "hotkey": { "ctrl": false, "alt": false, "shift": false, "win": false, "key": "Bogus" } }"#,
+        )
+        .expect("write");
+
+        let settings = load_settings(&paths).expect("load");
+        assert_eq!(settings.hotkey, Hotkey::default());
     }
 
     #[test]
     fn rejects_newer_schema_without_rewriting() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = paths(&dir);
-        let newer = br#"{ "schema": 2, "autosave": { "enabled": false } }"#;
+        let newer = br#"{ "schema": 3, "autosave": { "enabled": false } }"#;
         std::fs::write(paths.settings_file(), newer).expect("write");
 
         let error = load_settings(&paths).expect_err("newer schema");
         assert!(matches!(
             error,
             StoreError::SchemaTooNew {
-                found: 2,
+                found: 3,
                 supported
             } if supported == SETTINGS_SCHEMA
         ));

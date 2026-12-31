@@ -29,12 +29,8 @@ impl App {
                 }
             };
 
-            append_item(
-                menu,
-                MF_STRING,
-                MENU_PALETTE,
-                "Open palette  (Ctrl+Shift+E)",
-            );
+            let palette_label = format!("Open palette  ({})", self.settings.hotkey);
+            append_item(menu, MF_STRING, MENU_PALETTE, &palette_label);
             append_item(menu, MF_SEPARATOR, 0, "");
             append_item(
                 menu,

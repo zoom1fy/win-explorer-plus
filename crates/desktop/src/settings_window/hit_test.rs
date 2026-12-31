@@ -3,7 +3,8 @@
 use super::layout::{
     AUTOSAVE_Y, AUTOSTART_Y, BUTTON_H, BUTTON_W, BUTTON_Y, CARD_H, CARD_W, CARD_X, CLOSE_RECT,
     HISTORY_Y, INFO_RECT, INTERVAL_Y, PROMPT_RESTORE_Y, RectF, START_MINIMIZED_Y, WIDTH, back_rect,
-    data_copy_rect, data_open_rect, repo_button_rect, stepper_rects, update_button_rect,
+    data_copy_rect, data_open_rect, hotkey_rect, repo_button_rect, stepper_rects,
+    update_button_rect,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,7 @@ pub(super) enum Focus {
     Autostart,
     StartMinimized,
     PromptRestore,
+    Hotkey,
     Autosave,
     AutosaveInterval,
     HistoryLimit,
@@ -26,10 +28,11 @@ pub(super) enum Focus {
 
 impl Focus {
     pub(super) fn next(self, backwards: bool, about: bool) -> Self {
-        const SETTINGS: [Focus; 11] = [
+        const SETTINGS: [Focus; 12] = [
             Focus::Autostart,
             Focus::StartMinimized,
             Focus::PromptRestore,
+            Focus::Hotkey,
             Focus::Autosave,
             Focus::AutosaveInterval,
             Focus::HistoryLimit,
@@ -52,6 +55,7 @@ pub(super) enum Hit {
     Autostart,
     StartMinimized,
     PromptRestore,
+    Hotkey,
     Autosave,
     IntervalDecrease,
     IntervalIncrease,
@@ -120,6 +124,9 @@ pub(super) fn hit_test(x: i32, y: i32, scale: f32, about: bool) -> Option<Hit> {
     {
         return Some(Hit::PromptRestore);
     }
+    if hotkey_rect().contains(px, py) {
+        return Some(Hit::Hotkey);
+    }
     if (RectF {
         x: CARD_X,
         y: AUTOSAVE_Y,
@@ -181,6 +188,7 @@ mod tests {
         for expected in [
             Focus::StartMinimized,
             Focus::PromptRestore,
+            Focus::Hotkey,
             Focus::Autosave,
             Focus::AutosaveInterval,
             Focus::HistoryLimit,
@@ -203,6 +211,7 @@ mod tests {
             Focus::HistoryLimit,
             Focus::AutosaveInterval,
             Focus::Autosave,
+            Focus::Hotkey,
             Focus::PromptRestore,
             Focus::StartMinimized,
             Focus::Autostart,
@@ -236,6 +245,7 @@ mod tests {
             assert_eq!(at(100.0, 120.0), Some(Hit::Autostart));
             assert_eq!(at(100.0, 190.0), Some(Hit::StartMinimized));
             assert_eq!(at(100.0, 260.0), Some(Hit::PromptRestore));
+            assert_eq!(at(100.0, 308.0), Some(Hit::Hotkey));
             assert_eq!(at(100.0, 360.0), Some(Hit::Autosave));
             assert_eq!(at(100.0, 420.0), None);
             let (interval_minus, _, interval_plus) = stepper_rects(INTERVAL_Y);
@@ -268,10 +278,10 @@ mod tests {
                 ),
                 Some(Hit::HistoryIncrease)
             );
-            assert_eq!(at(400.0, 581.0), None);
-            assert_eq!(at(102.0, 581.0), Some(Hit::DataOpen));
-            assert_eq!(at(228.0, 581.0), Some(Hit::DataCopy));
-            assert_eq!(at(168.0, 581.0), None);
+            assert_eq!(at(400.0, 586.0), None);
+            assert_eq!(at(102.0, 586.0), Some(Hit::DataOpen));
+            assert_eq!(at(228.0, 586.0), Some(Hit::DataCopy));
+            assert_eq!(at(168.0, 586.0), None);
             assert_eq!(at(362.0, 642.0), Some(Hit::Cancel));
             assert_eq!(at(468.0, 642.0), Some(Hit::Save));
             assert_eq!(at(464.0, 34.0), Some(Hit::Info));
@@ -304,10 +314,11 @@ mod tests {
             );
             assert_eq!(at(420.0, 642.0), Some(Hit::Back));
             assert_eq!(at(340.0, 642.0), None);
-            assert_eq!(at(168.0, 581.0), None);
+            assert_eq!(at(168.0, 586.0), None);
             assert_eq!(at(100.0, 120.0), None);
             assert_eq!(at(100.0, 190.0), None);
             assert_eq!(at(100.0, 260.0), None);
+            assert_eq!(at(100.0, 308.0), None);
             assert_eq!(at(100.0, 360.0), None);
             let (interval_minus, _, _) = stepper_rects(INTERVAL_Y);
             assert_eq!(

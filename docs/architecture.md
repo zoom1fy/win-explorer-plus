@@ -566,7 +566,7 @@ write <path>.tmp  →  flush + sync_all  →  copy <path> to <path>.bak  →  re
 
 * Каждый сохраняемый JSON начинается с поля `"schema": <u32>`. Сейчас:
   `session.json` и файлы пресетов — `SCHEMA_VERSION = 1`, `settings.json` —
-  `SETTINGS_SCHEMA = 1`, `aliases.json` — `ALIAS_SCHEMA_VERSION = 2`.
+  `SETTINGS_SCHEMA = 2`, `aliases.json` — `ALIAS_SCHEMA_VERSION = 2`.
 * Номер схемы монотонно растёт. Любое изменение сохранённого контракта (новое
   обязательное поле, удаление или переименование поля, смена смысла/формата)
   увеличивает `schema`; для каждого шага `N-1 -> N` в читателе есть миграция и
@@ -633,6 +633,7 @@ crates/desktop/src/
 ├─ message_dialog/    // подтверждения/алерты: mod, layout, hit_test, state, render
 ├─ window_picker/     // выбор окна для пресета: mod, layout, hit_test, state, render
 ├─ overlay_menu_view/ // popup контекстного меню: mod, state, render (раскладка — overlay_menu.rs)
+├─ hotkey.rs          // глобальный хоткей: VK ↔ имя клавиши, модификаторы, Register/UnregisterHotKey
 ├─ location_text.rs   // человекочитаемая локация вкладки для вторичных строк UI (без raw CLSID)
 ├─ autostart.rs       // HKCU\...\Run, значение WinExplorerPlus, `"exe" --background`
 ├─ clipboard.rs       // копирование текста в буфер обмена (Win32 clipboard API)
@@ -668,12 +669,23 @@ crates/desktop/src/
   уничтожается. Сбой создания окна логируется и не прерывает restore (статус трея и
   уведомления работают как раньше).
 * `settings.json` (`wxp_store::Settings`): `autosave.{enabled, poll_interval_ms, debounce_ms, history_limit}`,
-  `startup.{prompt_restore, start_minimized}`; `poll_interval_ms` нормализуется к пресетам
+  `startup.{prompt_restore, start_minimized}`, `hotkey.{ctrl, alt, shift, win, key}`
+  (схема 2; в файлах схемы 1 отсутствующий `hotkey` получает дефолт
+  `Ctrl+Shift+E`, регистронезависимый ключ нормализуется, пустой набор
+  модификаторов или неизвестная клавиша откатываются к дефолту); `poll_interval_ms` нормализуется к пресетам
   `AUTOSAVE_INTERVAL_OPTIONS_MS` (10 с / 30 с / 60 с / 5 мин), остальные значения клампятся
   (`MIN_SNAPSHOT_LIMIT..MAX_SNAPSHOT_LIMIT`), битый JSON уходит в `corrupt/` и заменяется
   дефолтами. Галочка autostart читает/пишет реестр, а не `settings.json`; при
   `start_minimized = false` без флага `--background` приложение открывает окно настроек
   при запуске, а команда автозапуска пишется без `--background`.
+* Глобальный хоткей (`hotkey.rs`, `app/hotkey.rs`): при старте регистрируется
+  `settings.hotkey`; при ошибке `RegisterHotKey` (комбинация занята другим
+  приложением) показывается трей-уведомление с текстом конфликта и подсказкой
+  выбрать другой хоткей в настройках. Сохранение настроек с новой комбинацией
+  сначала снимает старую и пробует зарегистрировать новую; при конфликте
+  возвращает старую, показывает модальный диалог ошибки и не сохраняет файл
+  (окно настроек остаётся открытым). Пункт трея «Open palette» показывает
+  текущую комбинацию.
 * Автообновление (`updater.rs`, `wxp-update`): при старте (если не `WXP_UPDATE_DISABLE=1`)
   запускается останавливаемый поток `wxp-update-auto`: ждёт 10 с (`WXP_UPDATE_INITIAL_DELAY_MS`
   для тестов), проверяет последний GitHub Release (по умолчанию
@@ -707,7 +719,12 @@ crates/desktop/src/
   stepper-строки autosave interval (варианты 10 с / 30 с / 60 с / 5 мин) и snapshot limit
   (кнопки `-`/`+`, `Left`/`Right` с клавиатуры; snapshot limit доступен всегда),
   карточка Data folder с кнопками Open folder / Copy path (открытие папки через `ShellExecuteW`,
-  копирование пути в буфер обмена), подсказка хоткеев и кнопки Cancel/Save; состояния наведения/фокуса и hit-testing
+  копирование пути в буфер обмена), строка Global hotkey (клик/Enter/Space запускает
+  захват комбинации: модификаторы читаются `GetKeyState`, поддерживаются буквы,
+  цифры, `F1`–`F24` и именованные клавиши, `Esc` отменяет захват, `WM_SYSKEYDOWN`/`WM_SYSCHAR`
+  обрабатываются для Alt-комбинаций; на время захвата текущий хоткей снимается
+  с регистрации и возвращается после захвата/отмены/потери фокуса/закрытия окна),
+  подсказка хоткеев и кнопки Cancel/Save; состояния наведения/фокуса и hit-testing
   считаются в DIP и масштабируются по DPI (`WM_DPICHANGED`), заголовок перетаскивает
   окно (`WM_NCHITTEST=HTCAPTION`), `Tab`/`Shift+Tab`/`Space`/`Enter`/`Esc`
   обрабатываются в `settings_wnd_proc` (поэтому `IsDialogMessageW` в главном цикле
@@ -738,7 +755,8 @@ crates/desktop/src/
   кастомное окно используется нативный `MessageBoxW` как fallback.
 * Палитра (`palette/`, `tab_index.rs`): скрытое `WS_POPUP`-окно
   (`WxpPaletteWindow`, `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `WM_NCCALCSIZE` без рамки,
-  `WM_NCHITTEST=HTCLIENT`); по `Ctrl+Shift+E` (`RegisterHotKey` на окне трея) или
+  `WM_NCHITTEST=HTCLIENT`); по глобальному хоткею (по умолчанию `Ctrl+Shift+E`,
+  `RegisterHotKey` на окне трея) или
   пункту меню показывается в верхней части монитора с курсором. Отрисовка —
   Direct2D и DirectWrite (Segoe UI Variable с fallback на Segoe UI), DWM transient
   backdrop (`DWMSBT_TRANSIENTWINDOW`), `DWMWCP_ROUND`,
